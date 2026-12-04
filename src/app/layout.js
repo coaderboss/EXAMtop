@@ -9,9 +9,15 @@ import { useState, useEffect, useRef } from "react";
 import { database } from "../lib/firebase";
 import { ref, update, remove, get } from "firebase/database";
 import Script from "next/script";
+import {
+  useSilentSyncState,
+  triggerSilentRefresh,
+} from "../lib/silentCache";
 
 function Header() {
-  const { currentUser, userRole, loginWithGoogle, loginWithEmail, logout } = useAuth();
+  const { currentUser, userRole, isRevalidating, loginWithGoogle, loginWithEmail, logout } = useAuth();
+  const syncState = useSilentSyncState();
+  const lastAutoSyncRef = useRef(0);
   const pathname = usePathname();
   const router = useRouter();
 
@@ -31,6 +37,30 @@ function Header() {
     rollNo: "",
   });
   const settingsRef = useRef(null);
+
+  // Silent background auto-revalidation when returning after idle (>20s) or regaining connectivity
+  useEffect(() => {
+    if (typeof window === "undefined") return undefined;
+    const handleVisibility = () => {
+      if (document.visibilityState === "visible") {
+        const now = Date.now();
+        if (now - lastAutoSyncRef.current > 20000) {
+          lastAutoSyncRef.current = now;
+          triggerSilentRefresh("visibility");
+        }
+      }
+    };
+    const handleOnline = () => {
+      lastAutoSyncRef.current = Date.now();
+      triggerSilentRefresh("online");
+    };
+    document.addEventListener("visibilitychange", handleVisibility);
+    window.addEventListener("online", handleOnline);
+    return () => {
+      document.removeEventListener("visibilitychange", handleVisibility);
+      window.removeEventListener("online", handleOnline);
+    };
+  }, []);
 
   //  Login Modal States (Profile States ke theek neeche add karo)
   const [showLoginModal, setShowLoginModal] = useState(false);
@@ -333,6 +363,9 @@ function Header() {
 
   return (
     <>
+      {(syncState.isSyncing || isRevalidating) && (
+        <div className="examitop-sync-bar" aria-hidden="true" />
+      )}
       <div
         className="app-header"
         style={{
@@ -404,6 +437,40 @@ function Header() {
             className="header-actions"
             style={{ display: "flex", alignItems: "center", gap: "10px" }}
           >
+            {/* Silent Background Sync Button (Refreshes active data without browser reload) */}
+            {currentUser && (
+              <button
+                type="button"
+                onClick={() => triggerSilentRefresh("manual")}
+                disabled={syncState.isSyncing}
+                title={
+                  syncState.isSyncing || isRevalidating
+                    ? "Syncing latest changes..."
+                    : "Sync updates silently (no page reload)"
+                }
+                aria-label="Sync updates silently"
+                style={{
+                  borderRadius: "12px",
+                  width: "38px",
+                  height: "38px",
+                  padding: 0,
+                  display: "flex",
+                  alignItems: "center",
+                  justifyContent: "center",
+                  background: "#ffffff",
+                  border: "1px solid #e2e8f0",
+                  color: syncState.isSyncing ? "#2563eb" : "#475569",
+                  transition: "all 0.2s ease",
+                  cursor: syncState.isSyncing ? "wait" : "pointer",
+                  boxShadow: "0 1px 2px 0 rgba(0, 0, 0, 0.03)",
+                }}
+              >
+                <i
+                  className={`ti ti-refresh ${syncState.isSyncing ? "animate-spin" : ""}`}
+                  style={{ fontSize: "19px", margin: 0 }}
+                ></i>
+              </button>
+            )}
 
             {/* Settings Dropdown */}
             <div style={{ position: "relative" }} ref={settingsRef}>

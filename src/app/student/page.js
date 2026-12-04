@@ -19,6 +19,14 @@ import {
 } from "firebase/database";
 import SmilesViewer from "../../components/SmilesViewer";
 import { sanitizeSvg } from "../../lib/sanitizeSvg";
+import { normalizeSectionRulesMap } from "../../lib/studioAlgorithms";
+import {
+  readRouteUiState,
+  writeRouteUiState,
+  invalidateSwrKeys,
+  broadcastCacheInvalidation,
+} from "../../lib/silentCache";
+import { signInAnonymously } from "firebase/auth";
 
 // THE MASTER FIX: MathJax React Re-render Protector
 const StaticMath = memo(({ html, isBlock, style, className }) => {
@@ -64,14 +72,7 @@ function StudentPortalContent() {
   const [draftToResume, setDraftToResume] = useState(null);
   const [paletteFilter, setPaletteFilter] = useState("all"); // "all" | "answered" | "marked" | "pending"
   const [visitedQs, setVisitedQs] = useState({ 0: true });
-
-  // --- RESCUE / AUTO-HEAL STATE ---
-  const [rescueState, setRescueState] = useState({
-    active: false,
-    status: "idle", // "idle" | "rescuing" | "success" | "error" | "not_found"
-    message: "",
-  });
-  const rescueAttemptedRef = useRef(false);
+  const [lockedQs, setLockedQs] = useState({});
 
   // --- FORM STATES ---
   const [name, setName] = useState("");
@@ -116,33 +117,41 @@ function StudentPortalContent() {
   // 🛡️ TRUE SERVER TIME (Google Atomic Clock Sync - Prevents Local Machine Clock Tampering)
   const getTrueNow = () => Date.now() + (serverOffsetRef.current || 0);
 
-  // Maximum allowed questions based on section rules (Defined at component top to follow Rules of Hooks)
+  const normalizedSectionRulesMap = useMemo(
+    () => normalizeSectionRulesMap(activeTest?.sectionRules),
+    [activeTest?.sectionRules],
+  );
+
+  const getSecRuleLimit = (secName) => {
+    const clean = String(secName || "").trim().toLowerCase();
+    return clean ? normalizedSectionRulesMap.get(clean) || 0 : 0;
+  };
+
+  // Maximum allowed questions based on section rules (Normalized multi-section count)
   const maxAllowedQuestions = useMemo(() => {
     if (!activeTest?.questions) return 0;
-    if (
-      !activeTest?.sectionRules ||
-      Object.keys(activeTest.sectionRules).length === 0
-    ) {
-      return activeTest.questions.length;
+    if (normalizedSectionRulesMap.size === 0) return activeTest.questions.length;
+
+    const fallbackSec =
+      (activeTest.sections && activeTest.sections[0]) ||
+      activeTest.questions[0]?.section ||
+      "General";
+    const secCounts = new Map();
+    for (let i = 0; i < activeTest.questions.length; i++) {
+      const key = String(
+        activeTest.questions[i]?.section || fallbackSec,
+      )
+        .trim()
+        .toLowerCase();
+      secCounts.set(key, (secCounts.get(key) || 0) + 1);
     }
-    const secs =
-      activeTest.sections && activeTest.sections.length > 0
-        ? activeTest.sections
-        : [activeTest.questions[0]?.section || "General"];
     let total = 0;
-    secs.forEach((sec) => {
-      const secQs = activeTest.questions.filter(
-        (q) => (q.section || secs[0]) === sec,
-      ).length;
-      const limit = Number(activeTest.sectionRules[sec]);
-      if (limit > 0 && limit < secQs) {
-        total += limit;
-      } else {
-        total += secQs;
-      }
-    });
+    for (const [key, count] of secCounts.entries()) {
+      const limit = normalizedSectionRulesMap.get(key) || 0;
+      total += limit > 0 && limit < count ? limit : count;
+    }
     return total;
-  }, [activeTest]);
+  }, [activeTest, normalizedSectionRulesMap]);
 
   const currentQuestion = activeTest?.questions?.[curQ] || null;
 
@@ -154,7 +163,13 @@ function StudentPortalContent() {
   }, [step, curQ]);
 
   useEffect(() => {
-    setIsMounted(true);
+    Promise.resolve().then(() => {
+      setIsMounted(true);
+      const savedJoin = readRouteUiState("student_join_form");
+      if (savedJoin?.code && !searchParams?.get("code") && !searchParams?.get("token")) {
+        setCode((prev) => prev || savedJoin.code);
+      }
+    });
     const handleOnline = () => setIsDeviceOnline(true);
     const handleOffline = () => setIsDeviceOnline(false);
     if (typeof window !== "undefined") {
@@ -175,6 +190,12 @@ function StudentPortalContent() {
     };
   }, []);
 
+  useEffect(() => {
+    if (step === "join") {
+      writeRouteUiState("student_join_form", { code });
+    }
+  }, [step, code]);
+
   //   Profile Details Auto-Fill
   useEffect(() => {
     if (currentUser) {
@@ -185,86 +206,14 @@ function StudentPortalContent() {
     }
   }, [currentUser]);
 
-  // 🛡️ UNIVERSAL DRAFT RESCUE & AUTO-HEAL SENSOR
+  // 🛡️ ZERO-TRUST GUEST AUTH: Ensures guest candidates receive cryptographic JWT tokens
   useEffect(() => {
-    if (!isMounted || step === "exam") return;
-
-    const isRescueRequested = searchParams?.get("rescue") === "true";
-    const urlCode = searchParams?.get("code");
-
-    const scanForRescuableDraft = () => {
-      let foundKey = null;
-      let foundDraft = null;
-
-      for (let i = 0; i < localStorage.length; i++) {
-        const k = localStorage.key(i);
-        if (k && k.startsWith("exam_draft_")) {
-          try {
-            const raw = localStorage.getItem(k);
-            if (!raw) continue;
-            const decoded = decodeURIComponent(atob(raw));
-            const parsed = JSON.parse(decoded);
-
-            const hasAnswers =
-              Array.isArray(parsed.answers) &&
-              parsed.answers.some(
-                (ans) =>
-                  ans?.val !== null &&
-                  ans?.val !== undefined &&
-                  ans?.val !== "",
-              );
-
-            if (hasAnswers) {
-              foundKey = k;
-              foundDraft = parsed;
-              break;
-            }
-          } catch (e) {
-            console.warn("Skipping corrupt draft key:", k);
-          }
-        }
-      }
-
-      if (foundKey && foundDraft) {
-        const isExpired =
-          !foundDraft.endTime || foundDraft.endTime <= Date.now();
-
-        // Trigger if explicit rescue link was clicked OR unsubmitted exam has already expired
-        if (isRescueRequested || isExpired) {
-          const rawParts = foundKey.replace(/^exam_draft_/, "").split("_");
-          const parsedUid =
-            rawParts.length >= 4
-              ? rawParts[rawParts.length - 1]
-              : "anonymous";
-          const parsedRoll =
-            rawParts.length >= 4 ? rawParts[rawParts.length - 2] : "";
-          const parsedName =
-            rawParts.length >= 4 ? rawParts[rawParts.length - 3] : "Student";
-          const parsedTestId =
-            rawParts.length >= 4
-              ? rawParts.slice(0, rawParts.length - 3).join("_")
-              : rawParts[0];
-
-          performDraftRecovery(
-            foundDraft,
-            foundKey,
-            urlCode || parsedTestId,
-            parsedName,
-            parsedRoll,
-            parsedUid,
-          );
-        }
-      } else if (isRescueRequested) {
-        setRescueState({
-          active: true,
-          status: "not_found",
-          message: "Is browser me koi unsubmitted exam draft nahi mila.",
-        });
-      }
-    };
-
-    scanForRescuableDraft();
-  }, [isMounted, step, searchParams]);
+    if (isMounted && !authLoading && !currentUser && !auth.currentUser) {
+      signInAnonymously(auth).catch((err) => {
+        console.warn("Silent guest auth initialized locally:", err?.message || err);
+      });
+    }
+  }, [isMounted, authLoading, currentUser]);
 
   //   THE AUTO-JOIN SENSOR (SMART TOKEN DECODER & URL CODE LISTENER)
   useEffect(() => {
@@ -337,17 +286,59 @@ function StudentPortalContent() {
   }, [step, activeTest, code, name, roll]);
 
   useEffect(() => {
-    if (isMounted && !authLoading && step === "join") {
+    if (isMounted && !authLoading && step === "join" && !autoJoinTriggered.current) {
       const savedSession = sessionStorage.getItem("examitop_active_exam");
-      if (savedSession && !autoJoinTriggered.current) {
+      if (savedSession) {
         try {
           const parsed = JSON.parse(savedSession);
-          setCode(parsed.code);
-          setName(parsed.name);
-          setRoll(parsed.roll);
-          autoJoinTriggered.current = true;
-          handleJoinTest(parsed.code, parsed.name, parsed.roll, true); // true = silent/auto join
+          if (parsed.code) {
+            setCode(parsed.code);
+            setName(parsed.name || "");
+            setRoll(parsed.roll || "");
+            autoJoinTriggered.current = true;
+            handleJoinTest(parsed.code, parsed.name || "Student", parsed.roll || "", true);
+            return;
+          }
         } catch (e) {}
+      }
+
+      // Fallback: check localStorage for any pending unsubmitted draft
+      try {
+        for (let i = 0; i < localStorage.length; i++) {
+          const k = localStorage.key(i);
+          if (k && k.startsWith("exam_draft_")) {
+            const raw = localStorage.getItem(k);
+            if (!raw) continue;
+            const decoded = decodeURIComponent(atob(raw));
+            const draft = JSON.parse(decoded);
+            const hasAnswers =
+              Array.isArray(draft.answers) &&
+              draft.answers.some(
+                (a) => a?.val !== null && a?.val !== undefined && a?.val !== "",
+              );
+            if (hasAnswers) {
+              const parts = k.replace(/^exam_draft_/, "").split("_");
+              const parsedRoll = parts.length >= 4 ? parts[parts.length - 2] : "";
+              const parsedName = parts.length >= 4 ? parts[parts.length - 3] : "";
+              const parsedTestId = parts.length >= 4 ? parts.slice(0, parts.length - 3).join("_") : parts[0];
+
+              const targetCode = draft.testCode || draft.testId || parsedTestId;
+              const targetName = draft.name || (parsedName && parsedName !== "guest" ? parsedName : "");
+              const targetRoll = draft.roll || (parsedRoll && parsedRoll !== "noroll" ? parsedRoll : "");
+
+              if (targetCode) {
+                setCode(targetCode);
+                if (targetName) setName(targetName);
+                if (targetRoll) setRoll(targetRoll);
+                autoJoinTriggered.current = true;
+                handleJoinTest(targetCode, targetName || "Student", targetRoll || "", true);
+                break;
+              }
+            }
+          }
+        }
+      } catch (storageErr) {
+        console.warn("Storage auto-detection error:", storageErr);
       }
     }
   }, [isMounted, authLoading, step]);
@@ -441,32 +432,39 @@ function StudentPortalContent() {
       const safeName = name.trim() || "guest";
       const safeRoll = roll.trim() || "noroll";
       const draftData = {
+        testId: activeTest.id,
+        testCode: activeTest.code || code || "",
+        name: safeName,
+        roll: safeRoll,
         answers,
         curQ,
         endTime: endTimeRef.current,
         serverStartTime: serverStartTimeRef.current,
         warnings: warningsRef.current,
-        cheatLogs: cheatLogsRef.current,
+        cheatLogs: cheatLogsRef.current || [],
         shuffledQuestions: activeTest.questions,
+        lockedQs,
       };
 
       // AUTO-SAVE ENCODING (Line ~270)
       const jsonString = JSON.stringify(draftData);
       const secretPayload = btoa(encodeURIComponent(jsonString));
 
-      const uidSafe = currentUser?.uid || "nouid";
+      const uidSafe = currentUser?.uid || auth.currentUser?.uid || "nouid";
       localStorage.setItem(
         `exam_draft_${activeTest.id}_${safeName}_${safeRoll || "noroll"}_${uidSafe}`,
         secretPayload,
       );
     }
-  }, [answers, curQ, step, activeTest, name, roll]);
+  }, [answers, curQ, step, activeTest, name, roll, currentUser, lockedQs]);
 
   // THE BULLETPROOF LIVE PRESENCE ENGINE
   useEffect(() => {
     if (!sessionUidRef.current) {
       sessionUidRef.current =
-        currentUser?.uid || `guest_${Math.random().toString(36).substr(2, 9)}`;
+        currentUser?.uid ||
+        auth.currentUser?.uid ||
+        `guest_${Math.random().toString(36).substr(2, 9)}`;
     }
 
     if (step !== "exam" || !activeTest) return;
@@ -565,7 +563,7 @@ function StudentPortalContent() {
           localStorage.removeItem("examitop_pending_subs");
           setSysModal({
             type: "success",
-            msg: "Internet restored! Pending offline submissions safely synced.",
+            msg: "Connection restored. Pending offline submissions have been synchronized.",
           });
         } else {
           localStorage.setItem(
@@ -574,11 +572,15 @@ function StudentPortalContent() {
           );
           setSysModal({
             type: "warning",
-            msg: `Internet restored, but ${remaining.length} submissions failed to sync. Retrying later.`,
+            msg: `Connection restored. ${remaining.length} offline submission(s) pending sync. Will retry shortly.`,
           });
         }
       }
     };
+
+    if (typeof navigator !== "undefined" && navigator.onLine) {
+      handleOnline();
+    }
     window.addEventListener("online", handleOnline);
     return () => window.removeEventListener("online", handleOnline);
   }, []);
@@ -743,162 +745,6 @@ function StudentPortalContent() {
     }
   };
 
-  // 🛡️ DRAFT AUTO-RESCUE ENGINE (Recovers stuck & unsubmitted exams on client device)
-  const performDraftRecovery = async (
-    draft,
-    draftKey,
-    explicitTestId,
-    explicitName,
-    explicitRoll,
-    explicitUid,
-  ) => {
-    if (rescueAttemptedRef.current) return;
-    rescueAttemptedRef.current = true;
-
-    setRescueState({
-      active: true,
-      status: "rescuing",
-      message: "Syncing your answers with the evaluation vault...",
-    });
-
-    try {
-      const targetTestId =
-        explicitTestId || searchParams?.get("code") || activeTest?.id;
-      if (!targetTestId) {
-        throw new Error("Unable to identify Test ID for recovery.");
-      }
-
-      const questionsList =
-        draft.shuffledQuestions || activeTest?.questions || [];
-
-      // Map raw answers back to master indices
-      const rawAnswers = (draft.answers || []).map((ans, idx) => {
-        let actualQ = questionsList[idx];
-        let origQIdx =
-          actualQ?.originalQIdx !== undefined ? actualQ.originalQIdx : idx;
-        let origVal = ans?.val ?? null;
-
-        if (
-          origVal !== null &&
-          (actualQ?.type === "mcq" || actualQ?.type === "msq") &&
-          actualQ?.optionMap
-        ) {
-          if (Array.isArray(origVal)) {
-            origVal = origVal
-              .map((v) => actualQ.optionMap[v])
-              .filter((v) => v !== undefined);
-          } else {
-            origVal =
-              actualQ.optionMap[origVal] !== undefined
-                ? actualQ.optionMap[origVal]
-                : null;
-          }
-        }
-
-        if (typeof origVal === "string") {
-          let trimmed = origVal.trim();
-          if (
-            trimmed === "" ||
-            trimmed === "-" ||
-            trimmed === "." ||
-            trimmed === "-." ||
-            trimmed === "-0."
-          ) {
-            origVal = null;
-          }
-        }
-
-        return {
-          qIndex: origQIdx,
-          val: origVal,
-        };
-      });
-
-      const studentName =
-        currentUser?.displayName ||
-        explicitName ||
-        name ||
-        "Student";
-      const studentRoll =
-        currentUser?.rollNo ||
-        explicitRoll ||
-        roll ||
-        "";
-      const studentUid =
-        currentUser?.uid ||
-        (explicitUid && explicitUid !== "nouid" ? explicitUid : "anonymous");
-
-      const apiPayload = {
-        testId: targetTestId,
-        student: {
-          uid: studentUid,
-          name: studentName,
-          roll: studentRoll,
-        },
-        answers: rawAnswers,
-        timeTaken: "2:00:00 (Auto-Rescued)",
-        timeSpentPerQuestion: {},
-        cheatLogs: draft.cheatLogs || [],
-        isRecovery: true,
-      };
-
-      const token = auth.currentUser
-        ? await auth.currentUser.getIdToken(true)
-        : "";
-
-      const response = await fetch("/api/evaluate", {
-        method: "POST",
-        headers: {
-          "Content-Type": "application/json",
-          ...(token ? { Authorization: `Bearer ${token}` } : {}),
-        },
-        body: JSON.stringify(apiPayload),
-      });
-
-      const responseText = await response.text();
-      let result;
-      try {
-        result = JSON.parse(responseText);
-      } catch (e) {
-        throw new Error("Evaluation engine returned invalid response.");
-      }
-
-      if (
-        result.success ||
-        (result.message && result.message.includes("Duplicate"))
-      ) {
-        if (draftKey) {
-          localStorage.removeItem(draftKey);
-        }
-        sessionStorage.removeItem("examitop_active_exam");
-
-        setRescueState({
-          active: true,
-          status: "success",
-          message:
-            "Aapka 2 ghante ka exam successfully submit aur evaluate ho chuka hai! Result page par redirect ho rahe hain...",
-        });
-
-        setTimeout(() => {
-          router.replace("/student-results");
-        }, 2200);
-      } else {
-        setRescueState({
-          active: true,
-          status: "error",
-          message: result.message || "Failed to submit exam.",
-        });
-      }
-    } catch (err) {
-      console.error("Recovery execution failed:", err);
-      setRescueState({
-        active: true,
-        status: "error",
-        message: err.message || "Network error. Please tap Retry.",
-      });
-    }
-  };
-
   /// --- JOIN LOGIC ---
   //   NAYA: isAutoJoin flag add kiya gaya hai
   const handleJoinTest = async (
@@ -916,11 +762,14 @@ function StudentPortalContent() {
       (typeof overrideRoll === "string" ? overrideRoll : roll) || "";
 
     setJoinError("");
-    if (!currentUser) {
-      setJoinError(
-        "Guest access is temporarily locked (Coming Soon). Please log in to join exams.",
-      );
-      return;
+    let activeUser = currentUser || auth.currentUser;
+    if (!activeUser) {
+      try {
+        const cred = await signInAnonymously(auth);
+        activeUser = cred.user;
+      } catch (authErr) {
+        console.warn("Silent guest auth init:", authErr);
+      }
     }
     if (!finalName.trim()) {
       setJoinError("Please enter your full name.");
@@ -990,6 +839,27 @@ function StudentPortalContent() {
         }
       }
 
+      // 3. Check Direct ID Fallback (if finalCode is a direct testId)
+      if (!t) {
+        try {
+          const directSnap = await get(
+            ref(database, `tests_metadata/${finalCode}`),
+          );
+          if (directSnap.exists()) {
+            t = directSnap.val();
+          } else {
+            const legacyDirectSnap = await get(
+              ref(database, `tests/${finalCode}`),
+            );
+            if (legacyDirectSnap.exists()) {
+              t = legacyDirectSnap.val();
+            }
+          }
+        } catch (idErr) {
+          console.warn("Direct test ID fetch failed:", idErr);
+        }
+      }
+
       // 🛡️ Final Check
       if (!t) {
         if (isAutoJoin)
@@ -1002,11 +872,11 @@ function StudentPortalContent() {
         if (isAutoJoin)
           setSysModal({
             type: "error",
-            msg: "Intake Closed: The examiner is no longer accepting submissions.",
+            msg: "Intake Closed: The examiner is no longer accepting new candidate entries.",
           });
         else
           setJoinError(
-            "Intake Closed: The examiner is no longer accepting submissions.",
+            "Intake Closed: The examiner is no longer accepting new candidate entries.",
           );
         setIsFetchingTest(false);
         return;
@@ -1014,6 +884,43 @@ function StudentPortalContent() {
 
       const safeName = finalName.trim();
       const safeRoll = finalRoll.trim().toLowerCase();
+
+      // Check if candidate already has an in-progress local session/draft
+      const uidSafe = currentUser?.uid || auth.currentUser?.uid || "nouid";
+      let hasLocalDraft = Boolean(
+        localStorage.getItem(
+          `exam_draft_${t.id}_${safeName}_${safeRoll || "noroll"}_${uidSafe}`,
+        ) ||
+          localStorage.getItem(
+            `exam_draft_${t.id}_${safeName}_${safeRoll || "noroll"}_nouid`,
+          ),
+      );
+      if (!hasLocalDraft) {
+        for (let i = 0; i < localStorage.length; i++) {
+          const k = localStorage.key(i);
+          if (k && k.startsWith(`exam_draft_${t.id}_`)) {
+            hasLocalDraft = true;
+            break;
+          }
+        }
+      }
+
+      // 🛡️ INTAKE GATE CLOSURE: Prohibit new admissions once intake deadline expires
+      const rawClose = t.closeDate || t.expiryDate;
+      const isCreator = Boolean(
+        currentUser?.uid && t.creatorUid === currentUser.uid,
+      );
+      if (rawClose && !isCreator && !hasLocalDraft) {
+        const closeTime = new Date(rawClose).getTime();
+        if (!isNaN(closeTime) && getTrueNow() > closeTime) {
+          const msg =
+            "Assessment Hall Closed: The intake window for this examination has ended. New candidate entries are no longer permitted.";
+          if (isAutoJoin) setSysModal({ type: "error", msg });
+          else setJoinError(msg);
+          setIsFetchingTest(false);
+          return;
+        }
+      }
       // PHASE 3: Frontend Bouncer (STRICT O(1) LOCKOUT)
       let existingSub = false;
       const safeUserKey = currentUser?.uid || "nouid";
@@ -1057,10 +964,6 @@ function StudentPortalContent() {
           return false;
         });
       }
-
-      const isCreator = Boolean(
-        currentUser?.uid && t.creatorUid === currentUser.uid,
-      );
 
       if (existingSub && !isCreator) {
         const msg =
@@ -1151,47 +1054,48 @@ function StudentPortalContent() {
         }
       }
 
-      const uidSafe = currentUser?.uid || "nouid"; // Agar yahan scope me nahi hai toh wapas define karlo
-      const draftStr = localStorage.getItem(
+      let draftStr = localStorage.getItem(
         `exam_draft_${t.id}_${safeName}_${safeRoll || "noroll"}_${uidSafe}`,
       );
+      if (!draftStr && uidSafe !== "nouid") {
+        draftStr = localStorage.getItem(
+          `exam_draft_${t.id}_${safeName}_${safeRoll || "noroll"}_nouid`,
+        );
+      }
+      if (!draftStr) {
+        for (let i = 0; i < localStorage.length; i++) {
+          const k = localStorage.key(i);
+          if (k && k.startsWith(`exam_draft_${t.id}_`)) {
+            draftStr = localStorage.getItem(k);
+            break;
+          }
+        }
+      }
+
       if (draftStr) {
         try {
-          // DRAFT DECODING (Line ~475)
+          // DRAFT DECODING
           const decodedString = decodeURIComponent(atob(draftStr));
           const draft = JSON.parse(decodedString);
-          if (draft.endTime > Date.now()) {
+          const hasAnswers =
+            Array.isArray(draft.answers) &&
+            draft.answers.some(
+              (a) => a?.val !== null && a?.val !== undefined && a?.val !== "",
+            );
+          const isExpired = Boolean(
+            draft.endTime && draft.endTime <= Date.now(),
+          );
+          draft.isExpired = isExpired;
+
+          if (!isExpired || hasAnswers) {
             setDraftToResume(draft);
           } else {
-            // Check if draft has answers — NEVER wipe completed exams!
-            const hasAnswers =
-              Array.isArray(draft.answers) &&
-              draft.answers.some(
-                (a) => a?.val !== null && a?.val !== undefined && a?.val !== "",
-              );
-            if (hasAnswers) {
-              performDraftRecovery(
-                draft,
-                `exam_draft_${t.id}_${safeName}_${safeRoll || "noroll"}_${uidSafe}`,
-                t.id,
-                safeName,
-                safeRoll,
-                uidSafe,
-              );
-              return;
-            } else {
-              localStorage.removeItem(
-                `exam_draft_${t.id}_${safeName}_${safeRoll || "noroll"}_${uidSafe}`,
-              );
-            }
+            localStorage.removeItem(
+              `exam_draft_${t.id}_${safeName}_${safeRoll || "noroll"}_${uidSafe}`,
+            );
           }
         } catch (e) {
-          console.error(
-            "Tampered or corrupt draft data found. Clearing draft.",
-          );
-          localStorage.removeItem(
-            `exam_draft_${t.id}_${safeName}_${safeRoll || "noroll"}`,
-          );
+          console.error("Corrupt draft data found:", e);
         }
       }
 
@@ -1211,7 +1115,8 @@ function StudentPortalContent() {
   };
 
   const applySmartShuffle = (test) => {
-    if (test.shuffleOpts === false && test.shuffleQs !== true) return test;
+    const shouldShuffleQs = test.shuffleQs === true || test.randomOrder === true;
+    if (test.shuffleOpts === false && !shouldShuffleQs) return test;
 
     let clonedTest = JSON.parse(JSON.stringify(test));
 
@@ -1272,30 +1177,44 @@ function StudentPortalContent() {
     }
 
     // 2. SHUFFLE QUESTIONS
-    if (test.shuffleQs === true) {
+    if (shouldShuffleQs) {
+      const shuffleInPlace = (arr) => {
+        for (let i = arr.length - 1; i > 0; i--) {
+          const j = Math.floor(Math.random() * (i + 1));
+          [arr[i], arr[j]] = [arr[j], arr[i]];
+        }
+        return arr;
+      };
+
       if (clonedTest.sections && clonedTest.sections.length > 0) {
+        const uniqueSections = Array.from(new Set(clonedTest.sections));
+        const usedIndices = new Set();
         let finalShuffledQuestions = [];
-        clonedTest.sections.forEach((sec) => {
-          let sectionQs = clonedTest.questions.filter(
-            (q) =>
-              q.section === sec ||
-              (!q.section && sec === clonedTest.sections[0]),
-          );
-          for (let i = sectionQs.length - 1; i > 0; i--) {
-            const j = Math.floor(Math.random() * (i + 1));
-            [sectionQs[i], sectionQs[j]] = [sectionQs[j], sectionQs[i]];
-          }
+
+        uniqueSections.forEach((sec, secIdx) => {
+          const sectionQs = [];
+          clonedTest.questions.forEach((q, idx) => {
+            if (usedIndices.has(idx)) return;
+            const belongs = q.section === sec || (!q.section && secIdx === 0);
+            if (belongs) {
+              usedIndices.add(idx);
+              sectionQs.push(q);
+            }
+          });
+          shuffleInPlace(sectionQs);
           finalShuffledQuestions = [...finalShuffledQuestions, ...sectionQs];
         });
+
+        // Never drop questions whose section isn't listed in clonedTest.sections
+        const leftoverQs = clonedTest.questions.filter((_, idx) => !usedIndices.has(idx));
+        if (leftoverQs.length > 0) {
+          shuffleInPlace(leftoverQs);
+          finalShuffledQuestions = [...finalShuffledQuestions, ...leftoverQs];
+        }
+
         clonedTest.questions = finalShuffledQuestions;
       } else {
-        for (let i = clonedTest.questions.length - 1; i > 0; i--) {
-          const j = Math.floor(Math.random() * (i + 1));
-          [clonedTest.questions[i], clonedTest.questions[j]] = [
-            clonedTest.questions[j],
-            clonedTest.questions[i],
-          ];
-        }
+        shuffleInPlace(clonedTest.questions);
       }
     }
 
@@ -1307,20 +1226,19 @@ function StudentPortalContent() {
     handleFinalSubmitRef.current = handleFinalSubmit;
   });
 
-  // Auto-Submit Jitter (Fixed: passes { isAuto: true } to prevent deadlock)
+  // Auto-Submit Jitter & Dispatcher
   useEffect(() => {
     if (step === "exam" && endTimeRef.current) {
       const remaining = Math.floor((endTimeRef.current - getTrueNow()) / 1000);
 
       if (remaining <= 0 && !isActionLockedRef.current) {
-        isActionLockedRef.current = true; // Block double submissions
-        setIsSubmitting(true); // Spinner turant screen par aa jayega
+        isActionLockedRef.current = true; // Lock candidate inputs immediately
+        setIsSubmitting(true); // Display submission overlay immediately
 
-        // 0 se 2500 milliseconds ka random delay (Firebase Write Load Balancer)
-        const randomDelay = Math.floor(Math.random() * 2500);
+        // Random jitter (Firebase write load balancer)
+        const randomDelay = Math.floor(Math.random() * 2000);
 
         setTimeout(() => {
-          // Guaranteed auto-submit bypasses isSubmitting deadlock
           if (handleFinalSubmitRef.current) {
             handleFinalSubmitRef.current({ isAuto: true });
           }
@@ -1346,6 +1264,7 @@ function StudentPortalContent() {
     if (draftToResume) {
       setAnswers(draftToResume.answers);
       setCurQ(draftToResume.curQ);
+      setLockedQs(draftToResume.lockedQs || {});
       warningsRef.current = draftToResume.warnings || 0;
       cheatLogsRef.current = draftToResume.cheatLogs || [];
 
@@ -1366,6 +1285,18 @@ function StudentPortalContent() {
           ...prev,
           questions: draftToResume.shuffledQuestions,
         }));
+      }
+
+      if (endTimeRef.current <= getTrueNow()) {
+        setIsSubmitting(true);
+        isActionLockedRef.current = true;
+        handleFinalSubmit({
+          isAuto: true,
+          answers: draftToResume.answers,
+          questions: draftToResume.shuffledQuestions || activeTest.questions,
+          cheatLogs: draftToResume.cheatLogs || [],
+        });
+        return;
       }
     } else {
       const shuffledTest = applySmartShuffle(activeTest);
@@ -1398,8 +1329,33 @@ function StudentPortalContent() {
     setStep("exam");
   };
 
+  const isNavAllowed = activeTest?.allowNav !== false;
+  const isChangeAllowed = activeTest?.allowChange !== false;
+  const isPaletteShown = activeTest?.showPalette !== false;
+  const isQuestionLocked = (qIdx) => !isChangeAllowed && Boolean(lockedQs[qIdx]);
+
   const changeQuestion = (newIdx) => {
     if (newIdx === curQ) return;
+    if (!isNavAllowed && newIdx < curQ) {
+      setSysModal({
+        type: "warning",
+        msg: "Forward-Only Mode: Returning to previous questions is disabled by the examiner.",
+      });
+      return;
+    }
+
+    if (!isChangeAllowed) {
+      const curVal = answers[curQ]?.val;
+      const isCurAnswered =
+        curVal !== null &&
+        curVal !== undefined &&
+        curVal !== "" &&
+        (!Array.isArray(curVal) || curVal.length > 0);
+      if (isCurAnswered) {
+        setLockedQs((prev) => ({ ...prev, [curQ]: true }));
+      }
+    }
+
     let targetAreas = document.querySelectorAll(".q-area-content");
     targetAreas.forEach((el) => {
       el.style.transition = "none";
@@ -1417,8 +1373,9 @@ function StudentPortalContent() {
     const q = activeTest.questions[qIndex];
     if (!q) return true;
     const sec = q.section || (activeTest.sections && activeTest.sections[0]);
-    if (!sec) return true;
-    const limit = Number(activeTest.sectionRules[sec]);
+    const cleanTargetSec = String(sec || "").trim().toLowerCase();
+    if (!cleanTargetSec) return true;
+    const limit = getSecRuleLimit(cleanTargetSec);
     if (!limit || limit <= 0) return true;
 
     // Check if current question is already answered (modifications/re-selection allowed)
@@ -1430,11 +1387,14 @@ function StudentPortalContent() {
       (!Array.isArray(curVal) || curVal.length > 0);
     if (isAnsweredAlready) return true;
 
-    // Count answered questions in this section
+    // Count answered questions in this section (normalized match)
     let answeredCount = 0;
+    const fallbackSec = activeTest.sections && activeTest.sections[0];
     activeTest.questions.forEach((qq, idx) => {
-      const qSec = qq.section || (activeTest.sections && activeTest.sections[0]);
-      if (qSec === sec) {
+      const qSec = String(qq.section || fallbackSec || "")
+        .trim()
+        .toLowerCase();
+      if (qSec === cleanTargetSec) {
         const val = answers[idx]?.val;
         if (
           val !== null &&
@@ -1493,12 +1453,14 @@ function StudentPortalContent() {
   };
 
   const pickMCQ = (qIndex, optIndex) => {
+    if (isQuestionLocked(qIndex)) return;
     if (!canAttemptQuestion(qIndex)) return;
     let newAns = [...answers];
     newAns[qIndex].val = optIndex;
     setAnswers(newAns);
   };
   const pickMSQ = (qIndex, optIndex) => {
+    if (isQuestionLocked(qIndex)) return;
     let newAns = [...answers];
     let currentVal = Array.isArray(newAns[qIndex].val)
       ? [...newAns[qIndex].val]
@@ -1515,6 +1477,7 @@ function StudentPortalContent() {
     }
   };
   const pickInt = (qIndex, val) => {
+    if (isQuestionLocked(qIndex)) return;
     if (val !== "" && val !== null && val !== undefined) {
       if (!canAttemptQuestion(qIndex)) return;
     }
@@ -1525,6 +1488,7 @@ function StudentPortalContent() {
     setAnswers(newAns);
   };
   const pickSubj = (qIndex, val) => {
+    if (isQuestionLocked(qIndex)) return;
     if (val.trim() !== "" && !canAttemptQuestion(qIndex)) return;
     let newAns = [...answers];
     newAns[qIndex].val = val.trim() === "" ? null : val;
@@ -1536,6 +1500,7 @@ function StudentPortalContent() {
     setAnswers(newAns);
   };
   const clearAns = (qIndex) => {
+    if (isQuestionLocked(qIndex)) return;
     let newAns = [...answers];
     newAns[qIndex].val = null;
     setAnswers(newAns);
@@ -1624,7 +1589,8 @@ function StudentPortalContent() {
   // --- SECURE SUBMISSION LOGIC (Dumb Client Version) ---
   const handleFinalSubmit = async (options = {}) => {
     const isAuto = options?.isAuto === true;
-    if (!activeTest || step !== "exam") return;
+    if (!activeTest) return;
+    if (step !== "exam" && !isAuto) return;
     if (isSubmitting && !isAuto) return;
 
     clearInterval(timerRef.current);
@@ -1633,8 +1599,12 @@ function StudentPortalContent() {
     setShowConfirmModal(false);
 
     // 1. CREATE LIGHTWEIGHT PAYLOAD (Mapping shuffled back to Master Paper)
-    const rawAnswers = answers.map((ans, i) => {
-      let actualQ = activeTest.questions[i];
+    const sourceQuestions =
+      options?.questions || activeTest.questions || [];
+    const sourceAnswers = options?.answers || answers || [];
+
+    const rawAnswers = sourceAnswers.map((ans, i) => {
+      let actualQ = sourceQuestions[i];
       let origQIdx =
         actualQ?.originalQIdx !== undefined ? actualQ.originalQIdx : i;
 
@@ -1661,7 +1631,13 @@ function StudentPortalContent() {
       // Sanitize integer / partial inputs before submission
       if (typeof origVal === "string") {
         let trimmed = origVal.trim();
-        if (trimmed === "" || trimmed === "-" || trimmed === "." || trimmed === "-." || trimmed === "-0.") {
+        if (
+          trimmed === "" ||
+          trimmed === "-" ||
+          trimmed === "." ||
+          trimmed === "-." ||
+          trimmed === "-0."
+        ) {
           origVal = null;
         }
       }
@@ -1673,12 +1649,13 @@ function StudentPortalContent() {
 
     // Ensure time spent is also mapped to original backend question indices
     let mappedQTime = {};
-    Object.keys(qTime).forEach((shuffledIdx) => {
+    const sourceQTime = options?.qTime || qTime || {};
+    Object.keys(sourceQTime).forEach((shuffledIdx) => {
       let origQIdx =
-        activeTest.questions[shuffledIdx]?.originalQIdx !== undefined
-          ? activeTest.questions[shuffledIdx].originalQIdx
+        sourceQuestions[shuffledIdx]?.originalQIdx !== undefined
+          ? sourceQuestions[shuffledIdx].originalQIdx
           : shuffledIdx;
-      mappedQTime[origQIdx] = qTime[shuffledIdx];
+      mappedQTime[origQIdx] = sourceQTime[shuffledIdx];
     });
 
     const totalSecondsGiven = activeTest.duration
@@ -1695,14 +1672,14 @@ function StudentPortalContent() {
     const apiPayload = {
       testId: activeTest.id,
       student: {
-        uid: currentUser ? currentUser.uid : "anonymous",
-        name: name,
-        roll: roll,
+        uid: currentUser?.uid || auth.currentUser?.uid || "anonymous",
+        name: name || "Student",
+        roll: roll || "",
       },
       answers: rawAnswers,
       timeTaken: timeTakenStr,
       timeSpentPerQuestion: mappedQTime, // Sent mapped time
-      cheatLogs: cheatLogsRef.current,
+      cheatLogs: options?.cheatLogs || cheatLogsRef.current || [],
     };
 
     // EXPLICITLY KILL LIVE COUNTER
@@ -1715,11 +1692,22 @@ function StudentPortalContent() {
       }
     }
 
-    // 🔥 FIX: Define uidSafe here so it can be used for deletion
-    const uidSafe = currentUser?.uid || "nouid";
+    // 🛡️ CLEANUP: Safely remove all matching drafts and session markers
+    const uidSafe = currentUser?.uid || auth.currentUser?.uid || "nouid";
+    const safeName = (name || "").trim() || "guest";
+    const safeRoll = (roll || "").trim().toLowerCase() || "noroll";
     localStorage.removeItem(
-      `exam_draft_${activeTest.id}_${name.trim() || "guest"}_${roll.trim().toLowerCase() || "noroll"}_${uidSafe}`,
+      `exam_draft_${activeTest.id}_${safeName}_${safeRoll}_${uidSafe}`,
     );
+    localStorage.removeItem(
+      `exam_draft_${activeTest.id}_${safeName}_${safeRoll}_nouid`,
+    );
+    for (let i = localStorage.length - 1; i >= 0; i--) {
+      const k = localStorage.key(i);
+      if (k && k.startsWith(`exam_draft_${activeTest.id}_`)) {
+        localStorage.removeItem(k);
+      }
+    }
     sessionStorage.removeItem("examitop_active_exam");
 
     // OFFLINE VAULT SYNC LOGIC
@@ -1796,12 +1784,26 @@ function StudentPortalContent() {
 
       // SUCCESS REDIRECT (No Popup, direct to results)
       // Spinner screen chalti rahegi tab tak jab tak route push na ho jaye
+      writeRouteUiState("student_join_form", null);
       if (isExaminerDemo) {
         if (typeof window !== "undefined") {
           sessionStorage.removeItem("examitop_demo_examiner");
         }
         router.replace("/tests");
         return;
+      }
+      if (!isOffline && currentUser?.uid) {
+        const studentKeys = [
+          "student_history_summary",
+          "student_results_list",
+          "student_radar",
+        ];
+        invalidateSwrKeys(currentUser.uid, studentKeys);
+        broadcastCacheInvalidation(
+          currentUser.uid,
+          studentKeys,
+          "exam_submitted",
+        );
       }
       router.replace("/student-results");
       return;
@@ -2112,17 +2114,21 @@ function StudentPortalContent() {
       : "";
 
     const filterDim = matches ? "opacity-100" : "opacity-20 hover:opacity-70 scale-95";
+    const isLockedBack = !isNavAllowed && i < curQ;
 
     return (
       <button
         key={i}
         type="button"
-        className={`relative ${isMobile ? "h-11 text-sm font-black" : "h-9 text-xs font-bold"} w-full rounded-xl flex items-center justify-center transition-all cursor-pointer active:scale-90 ${btnStyle} ${currentIndicator} ${filterDim}`}
+        disabled={isLockedBack}
+        className={`relative ${isMobile ? "h-11 text-sm font-black" : "h-9 text-xs font-bold"} w-full rounded-xl flex items-center justify-center transition-all ${
+          isLockedBack ? "opacity-45 cursor-not-allowed" : "cursor-pointer active:scale-90"
+        } ${btnStyle} ${currentIndicator} ${filterDim}`}
         onClick={() => {
           changeQuestion(i);
           if (isMobile) setIsMobilePaletteOpen(false);
         }}
-        title={`Question ${displayNum || i + 1}: ${isDone ? "Answered" : isVisited ? "Visited (Unanswered)" : "Not Visited"}${isMarked ? " (Marked)" : ""}`}
+        title={`Question ${displayNum || i + 1}: ${isDone ? "Answered" : isVisited ? "Visited (Unanswered)" : "Not Visited"}${isMarked ? " (Marked)" : ""}${isLockedBack ? " (Locked)" : ""}`}
       >
         {displayNum || i + 1}
         {isDone && isMarked && (
@@ -2134,119 +2140,6 @@ function StudentPortalContent() {
 
   return (
     <div className="w-full max-w-[1400px] mx-auto px-4 sm:px-6 md:px-8 py-6 sm:py-8 animate-[fadeIn_0.3s_ease]">
-      {/* 🚀 AUTO-RESCUE / RECOVERY OVERLAY VIEW */}
-      {rescueState.active && (
-        <div className="fixed inset-0 z-[9999] bg-slate-950/95 backdrop-blur-xl flex items-center justify-center p-4">
-          <div className="max-w-md w-full bg-slate-900 border border-slate-800 rounded-3xl p-6 sm:p-8 text-center text-white shadow-2xl relative overflow-hidden">
-            <div className="absolute top-0 right-0 w-64 h-64 bg-blue-500/10 rounded-full blur-3xl pointer-events-none"></div>
-
-            {rescueState.status === "rescuing" && (
-              <>
-                <div className="w-16 h-16 mx-auto mb-5 rounded-2xl bg-blue-500/10 border border-blue-500/30 flex items-center justify-center text-blue-400 text-3xl">
-                  <i className="ti ti-loader-2 animate-spin"></i>
-                </div>
-                <h2 className="text-xl sm:text-2xl font-black mb-2 text-white">
-                  Rescuing Exam Submission
-                </h2>
-                <p className="text-xs sm:text-sm text-slate-400 mb-6 font-medium">
-                  {rescueState.message ||
-                    "Aapke 2 ghante ke answers cloud me sync aur evaluate ho rahe hain..."}
-                </p>
-                <div className="space-y-2 text-left bg-slate-800/80 rounded-2xl p-4 border border-slate-700/60 text-xs">
-                  <div className="flex items-center gap-2 text-emerald-400 font-bold">
-                    <i className="ti ti-check"></i> Encrypted answers restored from device
-                  </div>
-                  <div className="flex items-center gap-2 text-blue-400 font-bold animate-pulse">
-                    <i className="ti ti-refresh animate-spin"></i> Submitting to Cloud Evaluation Engine...
-                  </div>
-                  <div className="flex items-center gap-2 text-slate-500">
-                    <i className="ti ti-circle"></i> Preparing Scorecard & Leaderboard
-                  </div>
-                </div>
-              </>
-            )}
-
-            {rescueState.status === "success" && (
-              <>
-                <div className="w-16 h-16 mx-auto mb-5 rounded-2xl bg-emerald-500/10 border border-emerald-500/30 flex items-center justify-center text-emerald-400 text-3xl">
-                  <i className="ti ti-circle-check"></i>
-                </div>
-                <h2 className="text-xl sm:text-2xl font-black mb-2 text-emerald-400">
-                  Exam Successfully Submitted!
-                </h2>
-                <p className="text-xs sm:text-sm text-slate-300 mb-6 font-medium">
-                  {rescueState.message ||
-                    "Aapke answers evaluate ho chuke hain. Result portal par redirect ho rahe hain..."}
-                </p>
-                <button
-                  onClick={() => router.replace("/student-results")}
-                  className="w-full py-3.5 rounded-xl bg-emerald-600 hover:bg-emerald-500 text-white font-black text-sm transition-all shadow-lg shadow-emerald-600/30 cursor-pointer"
-                >
-                  View My Result / Scorecard
-                </button>
-              </>
-            )}
-
-            {rescueState.status === "error" && (
-              <>
-                <div className="w-16 h-16 mx-auto mb-5 rounded-2xl bg-rose-500/10 border border-rose-500/30 flex items-center justify-center text-rose-400 text-3xl">
-                  <i className="ti ti-alert-triangle"></i>
-                </div>
-                <h2 className="text-xl sm:text-2xl font-black mb-2 text-rose-400">
-                  Submission Notice
-                </h2>
-                <p className="text-xs sm:text-sm text-slate-300 mb-6 font-medium">
-                  {rescueState.message}
-                </p>
-                <div className="flex items-center gap-3">
-                  <button
-                    onClick={() =>
-                      setRescueState({
-                        active: false,
-                        status: "idle",
-                        message: "",
-                      })
-                    }
-                    className="flex-1 py-3 rounded-xl bg-slate-800 hover:bg-slate-700 text-slate-300 font-bold text-xs cursor-pointer border border-slate-700"
-                  >
-                    Go to Portal
-                  </button>
-                  <button
-                    onClick={() => {
-                      if (typeof window !== "undefined")
-                        window.location.reload();
-                    }}
-                    className="flex-1 py-3 rounded-xl bg-blue-600 hover:bg-blue-500 text-white font-bold text-xs cursor-pointer shadow-md shadow-blue-600/30"
-                  >
-                    Retry Now
-                  </button>
-                </div>
-              </>
-            )}
-
-            {rescueState.status === "not_found" && (
-              <>
-                <div className="w-16 h-16 mx-auto mb-5 rounded-2xl bg-amber-500/10 border border-amber-500/30 flex items-center justify-center text-amber-400 text-3xl">
-                  <i className="ti ti-info-circle"></i>
-                </div>
-                <h2 className="text-xl sm:text-2xl font-black mb-2 text-amber-400">
-                  No Pending Draft Found
-                </h2>
-                <p className="text-xs sm:text-sm text-slate-400 mb-6 font-medium">
-                  Is browser me koi unsubmitted exam ka draft nahi mila. Ho sakta hai aapka paper pehle hi submit ho chuka ho.
-                </p>
-                <button
-                  onClick={() => router.replace("/student-results")}
-                  className="w-full py-3.5 rounded-xl bg-blue-600 hover:bg-blue-500 text-white font-black text-sm transition-all shadow-lg shadow-blue-600/30 cursor-pointer"
-                >
-                  Check Student Results
-                </button>
-              </>
-            )}
-          </div>
-        </div>
-      )}
-
       {/* STEP 1: PREMIUM JOIN FORM */}
       {step === "join" && (
         <div className="relative max-w-[460px] mx-auto mt-6 sm:mt-14 animate-[fadeIn_0.4s_ease]">
@@ -2448,14 +2341,24 @@ function StudentPortalContent() {
             {draftToResume && (
               <div className="bg-amber-50/90 text-amber-900 border border-amber-200/90 px-5 py-4 rounded-2xl mb-6 shadow-xs flex items-start gap-3.5">
                 <div className="w-10 h-10 rounded-xl bg-amber-500 text-white flex items-center justify-center shrink-0 shadow-sm mt-0.5">
-                  <i className="ti ti-history text-xl"></i>
+                  <i
+                    className={`ti ${
+                      draftToResume?.isExpired
+                        ? "ti-circle-check"
+                        : "ti-history"
+                    } text-xl`}
+                  ></i>
                 </div>
                 <div>
                   <h4 className="text-sm font-black text-amber-900 mb-0.5">
-                    Active Session Restored
+                    {draftToResume?.isExpired
+                      ? "Exam Duration Concluded"
+                      : "Active Session Restored"}
                   </h4>
                   <p className="text-xs sm:text-[13px] font-medium text-amber-800/90 leading-relaxed">
-                    We detected an incomplete exam session. Your previously chosen answers have been loaded securely, and your timer will resume from where you left off.
+                    {draftToResume?.isExpired
+                      ? "Your allocated exam duration has ended. All your answers have been preserved safely. Click below to submit your exam to the evaluation engine and view your results."
+                      : "We detected an incomplete exam session. Your previously chosen answers have been loaded securely, and your timer will resume from where you left off."}
                   </p>
                 </div>
               </div>
@@ -2702,15 +2605,25 @@ function StudentPortalContent() {
               <button
                 type="button"
                 className={`w-full ${draftToResume ? "" : "sm:w-2/3"} py-3.5 text-white font-black text-[15px] rounded-2xl shadow-lg transition-all active:scale-[0.98] flex items-center justify-center gap-2 cursor-pointer ${
-                  rulesAgreed
+                  rulesAgreed || draftToResume
                     ? "bg-gradient-to-r from-blue-600 to-indigo-600 hover:from-blue-700 hover:to-indigo-700 shadow-blue-600/25"
                     : "bg-slate-400 cursor-not-allowed opacity-60 shadow-none"
                 }`}
                 onClick={startExam}
-                disabled={!rulesAgreed}
+                disabled={!rulesAgreed && !draftToResume}
               >
-                <i className="ti ti-player-play text-lg"></i>
-                <span>{draftToResume ? "Resume Assessment Now" : "Start Assessment Now"}</span>
+                <i
+                  className={`ti ${
+                    draftToResume?.isExpired ? "ti-send" : "ti-player-play"
+                  } text-lg`}
+                ></i>
+                <span>
+                  {draftToResume
+                    ? draftToResume?.isExpired
+                      ? "Submit Completed Assessment"
+                      : "Resume Assessment Now"
+                    : "Start Assessment Now"}
+                </span>
               </button>
             </div>
           </div>
@@ -2782,12 +2695,19 @@ function StudentPortalContent() {
                       const isCurrentSec =
                         String(currentQuestion?.section) === String(sec) ||
                         (!currentQuestion?.section && idx === 0);
+                      const isSecBlocked =
+                        !isNavAllowed && firstQIdx !== -1 && firstQIdx < curQ;
 
                       return (
                         <button
                           key={idx}
                           type="button"
-                          className={`px-3 py-1.5 rounded-xl text-xs font-black whitespace-nowrap transition-all cursor-pointer ${
+                          disabled={isSecBlocked}
+                          className={`px-3 py-1.5 rounded-xl text-xs font-black whitespace-nowrap transition-all ${
+                            isSecBlocked
+                              ? "opacity-45 cursor-not-allowed text-slate-400"
+                              : "cursor-pointer"
+                          } ${
                             isCurrentSec
                               ? "bg-white text-blue-700 shadow-xs border border-slate-200"
                               : "text-slate-600 hover:text-slate-900 hover:bg-white/60"
@@ -2864,12 +2784,19 @@ function StudentPortalContent() {
                     const isCurrentSec =
                       String(currentQuestion?.section) === String(sec) ||
                       (!currentQuestion?.section && idx === 0);
+                    const isSecBlocked =
+                      !isNavAllowed && firstQIdx !== -1 && firstQIdx < curQ;
 
                     return (
                       <button
                         key={idx}
                         type="button"
-                        className={`px-3 py-1 rounded-lg text-[11px] font-black whitespace-nowrap transition-all cursor-pointer ${
+                        disabled={isSecBlocked}
+                        className={`px-3 py-1 rounded-lg text-[11px] font-black whitespace-nowrap transition-all ${
+                          isSecBlocked
+                            ? "opacity-45 cursor-not-allowed"
+                            : "cursor-pointer"
+                        } ${
                           isCurrentSec
                             ? "bg-blue-600 text-white shadow-xs"
                             : "bg-slate-100 text-slate-600 border border-slate-200"
@@ -2886,7 +2813,10 @@ function StudentPortalContent() {
               )}
             </div>
 
-            <div className="split-exam-layout">
+            <div
+              className="split-exam-layout"
+              style={!isPaletteShown ? { gridTemplateColumns: "1fr" } : undefined}
+            >
               {/* LEFT PANE: INDEPENDENT QUESTION SECTION */}
               <div className="q-area-wrapper">
                 <div className="q-area-scroll custom-scrollbar">
@@ -2921,6 +2851,13 @@ function StudentPortalContent() {
                             <span>Marked</span>
                           </span>
                         )}
+
+                        {isQuestionLocked(curQ) && (
+                          <span className="inline-flex items-center gap-1 text-xs font-bold text-rose-800 bg-rose-50 border border-rose-200 px-2.5 py-1 rounded-lg shadow-2xs">
+                            <i className="ti ti-lock text-rose-600 text-xs"></i>
+                            <span>Answer Locked</span>
+                          </span>
+                        )}
                       </div>
 
                       {/* Right: Consolidated Marking Tag + Section Attempt Limit */}
@@ -2944,10 +2881,7 @@ function StudentPortalContent() {
                           const curSec =
                             currentQuestion?.section ||
                             (activeTest?.sections && activeTest.sections[0]);
-                          const secRule =
-                            activeTest?.sectionRules && curSec
-                              ? Number(activeTest.sectionRules[curSec])
-                              : 0;
+                          const secRule = getSecRuleLimit(curSec);
                           if (secRule > 0) {
                             return (
                               <span className="inline-flex items-center gap-1 text-xs font-bold bg-amber-50 text-amber-900 border border-amber-200 px-2.5 py-1 rounded-lg shadow-2xs">
@@ -3275,6 +3209,7 @@ function StudentPortalContent() {
                             </div>
                             <textarea
                               value={answers[curQ]?.val || ""}
+                              readOnly={isQuestionLocked(curQ)}
                               onChange={(e) => pickSubj(curQ, e.target.value)}
                               placeholder="Type your structured, step-by-step descriptive answer here..."
                               className="w-full flex-1 min-h-[220px] bg-white border-2 border-purple-200 text-[16px] font-medium text-slate-800 rounded-2xl p-4 sm:p-5 outline-none focus:border-purple-600 focus:ring-4 focus:ring-purple-500/10 transition-all resize-none shadow-inner leading-relaxed custom-scrollbar"
@@ -3308,7 +3243,8 @@ function StudentPortalContent() {
                         <span>{answers[curQ]?.marked ? "Marked" : "Mark for Review"}</span>
                       </button>
 
-                      {answers[curQ]?.val !== null &&
+                      {!isQuestionLocked(curQ) &&
+                        answers[curQ]?.val !== null &&
                         answers[curQ]?.val !== undefined &&
                         (!Array.isArray(answers[curQ].val) || answers[curQ].val.length > 0) && (
                           <button
@@ -3324,22 +3260,25 @@ function StudentPortalContent() {
                     </div>
 
                     {/* Center on Mobile: Palette Toggle Icon */}
-                    <button
-                      type="button"
-                      className="lg:hidden w-11 h-11 rounded-xl bg-slate-100 hover:bg-blue-50 text-slate-700 hover:text-blue-600 border border-slate-200 flex items-center justify-center shrink-0 active:scale-95 transition-all cursor-pointer shadow-xs"
-                      onClick={() => setIsMobilePaletteOpen(!isMobilePaletteOpen)}
-                      title="Open Question Palette"
-                    >
-                      <i className="ti ti-layout-grid text-xl"></i>
-                    </button>
+                    {isPaletteShown && (
+                      <button
+                        type="button"
+                        className="lg:hidden w-11 h-11 rounded-xl bg-slate-100 hover:bg-blue-50 text-slate-700 hover:text-blue-600 border border-slate-200 flex items-center justify-center shrink-0 active:scale-95 transition-all cursor-pointer shadow-xs"
+                        onClick={() => setIsMobilePaletteOpen(!isMobilePaletteOpen)}
+                        title="Open Question Palette"
+                      >
+                        <i className="ti ti-layout-grid text-xl"></i>
+                      </button>
+                    )}
 
                     {/* Right: Prev & Next/Submit */}
                     <div className="flex items-center gap-2">
                       <button
                         type="button"
-                        disabled={curQ === 0}
+                        disabled={curQ === 0 || !isNavAllowed}
                         onClick={() => changeQuestion(curQ - 1)}
                         className="px-3.5 sm:px-5 py-2.5 sm:py-3 rounded-xl bg-slate-100 hover:bg-slate-200 disabled:opacity-40 disabled:cursor-not-allowed text-slate-700 font-black text-xs sm:text-sm flex items-center gap-1.5 transition-all active:scale-95 cursor-pointer shadow-xs"
+                        title={!isNavAllowed ? "Forward-Only Mode: Previous locked" : "Previous Question"}
                       >
                         <i className="ti ti-arrow-left text-sm"></i>
                         <span className="hidden sm:inline">Prev</span>
@@ -3372,7 +3311,8 @@ function StudentPortalContent() {
               {/* ======================================= */}
               {/* RIGHT PANE: DESKTOP EXECUTIVE QUESTION PALETTE */}
               {/* ======================================= */}
-              <div className="desktop-palette">
+              {isPaletteShown && (
+                <div className="desktop-palette">
                 <div className="bg-white rounded-3xl border border-slate-200/90 shadow-[0_10px_30px_-10px_rgba(15,23,42,0.05)] p-4 sm:p-5 flex flex-col h-full overflow-hidden">
                   {/* 1. Header with Stats & Progress */}
                   <div className="flex items-center justify-between pb-3.5 border-b border-slate-100 shrink-0">
@@ -3441,11 +3381,14 @@ function StudentPortalContent() {
                         let secTotal = 0;
                         const secQuestions = [];
 
+                        const normTargetSec = String(sec || "").trim().toLowerCase();
                         activeTest.questions.forEach((qq, i) => {
-                          if (
-                            qq.section === sec ||
-                            (!qq.section && sec === activeTest.sections[0])
-                          ) {
+                          const qNormSec = String(
+                            qq.section || (activeTest.sections && activeTest.sections[0]) || "",
+                          )
+                            .trim()
+                            .toLowerCase();
+                          if (qNormSec === normTargetSec) {
                             secTotal++;
                             const a = answers[i];
                             const isDone = a?.val !== null && a?.val !== undefined && a?.val !== "" && (!Array.isArray(a?.val) || a.val.length > 0);
@@ -3456,7 +3399,7 @@ function StudentPortalContent() {
 
                         if (secTotal === 0) return null;
 
-                        const secRule = activeTest?.sectionRules ? Number(activeTest.sectionRules[sec]) : 0;
+                        const secRule = getSecRuleLimit(sec);
                         const hasLimit = secRule > 0 && secRule < secTotal;
                         const targetLimit = hasLimit ? secRule : secTotal;
                         const isSecComplete = secAttempted >= targetLimit;
@@ -3500,22 +3443,24 @@ function StudentPortalContent() {
                     </button>
                   </div>
                 </div>
-              </div>
+                </div>
+              )}
 
               {/* ======================================= */}
               {/* MOBILE BOTTOM SHEET PALETTE (PREMIUM)   */}
               {/* ======================================= */}
-              {isMobilePaletteOpen && (
+              {isPaletteShown && isMobilePaletteOpen && (
                 <div
                   className="hide-desktop fixed inset-0 z-[995] bg-slate-900/60 backdrop-blur-sm animate-[fadeIn_0.2s_ease]"
                   onClick={() => setIsMobilePaletteOpen(false)}
                 ></div>
               )}
 
-              <div
-                className={`hide-desktop fixed bottom-0 left-0 right-0 z-[1000] bg-white rounded-t-[32px] shadow-[0_-20px_50px_rgba(0,0,0,0.25)] flex flex-col transition-transform duration-300 ease-out ${
-                  isMobilePaletteOpen ? "translate-y-0" : "translate-y-full pointer-events-none"
-                }`}
+              {isPaletteShown && (
+                <div
+                  className={`hide-desktop fixed bottom-0 left-0 right-0 z-[1000] bg-white rounded-t-[32px] shadow-[0_-20px_50px_rgba(0,0,0,0.25)] flex flex-col transition-transform duration-300 ease-out ${
+                    isMobilePaletteOpen ? "translate-y-0" : "translate-y-full pointer-events-none"
+                  }`}
                 style={{
                   maxHeight: "88vh",
                   height: isMobilePaletteOpen ? "auto" : "0",
@@ -3602,11 +3547,14 @@ function StudentPortalContent() {
                       let secTotal = 0;
                       const secQuestions = [];
 
+                      const normTargetSec = String(sec || "").trim().toLowerCase();
                       activeTest.questions.forEach((qq, i) => {
-                        if (
-                          qq.section === sec ||
-                          (!qq.section && sec === activeTest.sections[0])
-                        ) {
+                        const qNormSec = String(
+                          qq.section || (activeTest.sections && activeTest.sections[0]) || "",
+                        )
+                          .trim()
+                          .toLowerCase();
+                        if (qNormSec === normTargetSec) {
                           secTotal++;
                           const a = answers[i];
                           const isDone = a?.val !== null && a?.val !== undefined && a?.val !== "" && (!Array.isArray(a?.val) || a.val.length > 0);
@@ -3617,7 +3565,7 @@ function StudentPortalContent() {
 
                       if (secTotal === 0) return null;
 
-                      const secRule = activeTest?.sectionRules ? Number(activeTest.sectionRules[sec]) : 0;
+                      const secRule = getSecRuleLimit(sec);
                       const hasLimit = secRule > 0 && secRule < secTotal;
                       const targetLimit = hasLimit ? secRule : secTotal;
                       const isSecComplete = secAttempted >= targetLimit;
@@ -3662,7 +3610,8 @@ function StudentPortalContent() {
                     <i className="ti ti-lock-check text-lg"></i> Submit Final Test
                   </button>
                 </div>
-              </div>
+                </div>
+              )}
             </div>
 
             
@@ -3859,8 +3808,14 @@ function StudentPortalContent() {
                           {activeTest.sections.map((sec) => {
                             let secAttempted = 0;
                             let secTotal = 0;
+                            const normTargetSec = String(sec || "").trim().toLowerCase();
                             activeTest.questions.forEach((qq, idx) => {
-                              if (qq.section === sec || (!qq.section && sec === activeTest.sections[0])) {
+                              const qNormSec = String(
+                                qq.section || (activeTest.sections && activeTest.sections[0]) || "",
+                              )
+                                .trim()
+                                .toLowerCase();
+                              if (qNormSec === normTargetSec) {
                                 secTotal++;
                                 const a = answers[idx];
                                 if (a?.val !== null && a?.val !== undefined && a?.val !== "" && (!Array.isArray(a?.val) || a.val.length > 0)) {
@@ -3868,7 +3823,7 @@ function StudentPortalContent() {
                                 }
                               }
                             });
-                            const secRule = activeTest?.sectionRules ? Number(activeTest.sectionRules[sec]) : 0;
+                            const secRule = getSecRuleLimit(sec);
                             const limit = secRule > 0 ? secRule : secTotal;
                             const isLimitHit = secAttempted >= limit;
 

@@ -1,13 +1,23 @@
 // src/app/student-results/page.js
 "use client";
-import { useState, useEffect, memo } from "react";
+import { useState, useEffect, memo, useRef } from "react";
 import { useAuth } from "../../context/AuthContext";
 import { useRouter } from "next/navigation";
 import { database, auth } from "../../lib/firebase";
-import { ref, get, query, orderByChild, equalTo } from "firebase/database";
+import { ref, get, onValue, query, orderByChild, equalTo } from "firebase/database";
 import FigureRenderer from "../../components/FigureRenderer";
 import SmilesViewer from "../../components/SmilesViewer";
 import { sanitizeSvg } from "../../lib/sanitizeSvg";
+import {
+  beginSync,
+  endSync,
+  getSwrCache,
+  setSwrCache,
+  hasCollectionChanged,
+  readRouteUiState,
+  writeRouteUiState,
+  useSilentRefreshHandler,
+} from "../../lib/silentCache";
 
 //   THE MASTER FIX: MathJax React Re-render Protector
 const StaticMath = memo(({ html, isBlock, style, className }) => {
@@ -52,12 +62,21 @@ export default function StudentResults() {
   const [selectedSubject, setSelectedSubject] = useState("all");
   const [sortBy, setSortBy] = useState("newest"); // 'newest', 'score'
 
-  const [nowTick, setNowTick] = useState(Date.now());
+  const [nowTick, setNowTick] = useState(() => Date.now());
   const [leaderboardData, setLeaderboardData] = useState({
     rank: null,
     totalParticipants: null,
     loading: false,
   });
+  const historyRef = useRef(myHistory);
+  const uiHydratedRef = useRef(false);
+
+  useEffect(() => {
+    historyRef.current = myHistory;
+  }, [myHistory]);
+
+  const resultListFingerprint = (item) =>
+    `${item?.test?.id ?? ""}|${item?.sub?.score ?? 0}|${Boolean(item?.test?.released)}|${Boolean(item?.sub?.isPublished)}|${item?.test?.resultVis ?? ""}|${item?.test?.scoreVis ?? ""}`;
 
   useEffect(() => {
     const interval = setInterval(() => setNowTick(Date.now()), 5000);
@@ -146,131 +165,242 @@ export default function StudentResults() {
     window.scrollTo({ top: 0, behavior: "smooth" });
   };
 
-  // 🚀 BULLETPROOF FETCH WITH RUTHLESS GHOST FILTER (RESULTS PAGE)
-  useEffect(() => {
-    const fetchStudentHistory = async () => {
-      if (!currentUser) return;
+  // 🚀 BULLETPROOF FETCH WITH SWR CACHE, REALTIME RESULT-UNLOCK SYNC & UI STATE RESUME
+  const syncStudentHistory = async (uid, { silent = false } = {}) => {
+    if (!uid) {
+      setFetchingResults(false);
+      return;
+    }
+    if (!silent && historyRef.current.length === 0) {
+      setFetchingResults(true);
+    }
+    beginSync("student_results");
+    try {
+      let historyTemp = [];
       try {
-        setFetchingResults(true);
-        let historyTemp = [];
-        const safeUserKey = currentUser.uid;
+        const userSubSnap = await get(ref(database, `user_submissions/${uid}`));
+        if (userSubSnap.exists()) {
+          const userSubs = userSubSnap.val();
+          const historyPromises = Object.keys(userSubs).map(async (key) => {
+            const sub = userSubs[key];
+            if (!sub) return null;
+            const testId = sub.testId || key;
+            if (!testId || testId === "undefined" || sub.score === undefined)
+              return null;
 
-        // 1. NEW ARCHITECTURE FETCH
-        try {
-          const userSubSnap = await get(
-            ref(database, `user_submissions/${safeUserKey}`),
-          );
-          if (userSubSnap.exists()) {
-            const userSubs = userSubSnap.val();
+            let title = sub.testTitle || "";
+            let code = sub.testCode || "N/A";
+            let totalMarks = sub.totalMarks;
+            let subject = sub.subject || "General";
 
-            // 🔥 FIX LOGIC.4: Parallelized Promise.all() Map (Eliminates N+1 Sequential Network Waterfall)
-            const historyPromises = Object.keys(userSubs).map(async (key) => {
-              const sub = userSubs[key];
-              if (!sub) return null;
-              const testId = sub.testId || key;
+            let tVis = sub.resultVis || "manual";
+            let tScoreVis = sub.scoreVis || "show";
+            let tReleased = false;
+            let tPubTime = sub.resultPublishTime || null;
 
-              if (!testId || testId === "undefined" || sub.score === undefined)
-                return null;
-
-              let title = sub.testTitle || "";
-              let code = sub.testCode || "N/A";
-              let totalMarks = sub.totalMarks;
-              let subject = sub.subject || "General";
-
-              // Stop hardcoding 'instant'. Read real settings from Metadata!
-              let tVis = sub.resultVis || "manual";
-              let tReleased = false;
-              let tPubTime = sub.resultPublishTime || null;
-
-              try {
-                let metaSnap = await get(
-                  ref(database, `tests_metadata/${testId}`),
-                );
-                if (metaSnap.exists()) {
-                  const m = metaSnap.val();
-                  title = m.title || title || `Assessment (${code})`;
-                  code = m.code || code;
-                  totalMarks = m.totalMarks || totalMarks || 100;
-                  subject = m.subject || subject || "General";
-                  tVis = m.resultVis || sub.resultVis || "manual";
-                  tReleased = m.released === true;
-                  tPubTime =
-                    m.resultPublishTime || sub.resultPublishTime || null;
-                } else {
-                  title = title || `Assessment (${code})`;
-                  totalMarks = totalMarks || 100;
-                  tVis = sub.resultVis || "manual";
-                }
-              } catch (e) {
+            try {
+              const metaSnap = await get(ref(database, `tests_metadata/${testId}`));
+              if (metaSnap.exists()) {
+                const m = metaSnap.val();
+                title = m.title || title || `Assessment (${code})`;
+                code = m.code || code;
+                totalMarks = m.totalMarks || totalMarks || 100;
+                subject = m.subject || subject || "General";
+                tVis = m.resultVis || sub.resultVis || "manual";
+                tScoreVis = m.scoreVis || sub.scoreVis || "show";
+                tReleased = m.released === true;
+                tPubTime = m.resultPublishTime || sub.resultPublishTime || null;
+              } else {
                 title = title || `Assessment (${code})`;
                 totalMarks = totalMarks || 100;
                 tVis = sub.resultVis || "manual";
               }
+            } catch {
+              title = title || `Assessment (${code})`;
+              totalMarks = totalMarks || 100;
+              tVis = sub.resultVis || "manual";
+            }
 
-              // Read isPublished boolean directly from user_submissions node! Zero client permission dependencies!
-              const individualPublishStatus = sub.isPublished === true;
+            return {
+              test: {
+                id: testId,
+                dbKey: key,
+                title,
+                code,
+                subject,
+                totalMarks: Number(totalMarks || 100),
+                resultVis: tVis,
+                scoreVis: tScoreVis,
+                released: tReleased,
+                resultPublishTime: tPubTime,
+              },
+              sub: {
+                score: Number(sub.score || 0),
+                time:
+                  sub.time ||
+                  (sub.timestamp
+                    ? new Date(sub.timestamp).toLocaleString("en-IN")
+                    : "Recent"),
+                timestamp: sub.timestamp || 0,
+                correct: sub.correct || 0,
+                wrong: sub.wrong || 0,
+                skipped: sub.skipped || 0,
+                isPublished: sub.isPublished === true,
+                roll: sub.studentRoll || sub.roll || null,
+                studentKey: sub.studentKey || key,
+              },
+              canView: true,
+            };
+          });
 
-              return {
-                test: {
-                  id: testId,
-                  dbKey: key,
-                  title: title,
-                  code: code,
-                  subject: subject,
-                  totalMarks: Number(totalMarks || 100),
-                  resultVis: tVis,
-                  released: tReleased,
-                  resultPublishTime: tPubTime,
-                },
-                sub: {
-                  score: Number(sub.score || 0),
-                  time:
-                    sub.time ||
-                    (sub.timestamp
-                      ? new Date(sub.timestamp).toLocaleString("en-IN")
-                      : "Recent"),
-                  timestamp: sub.timestamp || 0,
-                  correct: sub.correct || 0,
-                  wrong: sub.wrong || 0,
-                  skipped: sub.skipped || 0,
-                  isPublished: individualPublishStatus, // 🔥 Use the fetched live status here
-                  roll: sub.studentRoll || sub.roll || null,
-                  studentKey: sub.studentKey || key,
-                },
-                canView: true,
-              };
-            });
-
-            const resolvedHistory = await Promise.all(historyPromises);
-            const validHistory = resolvedHistory.filter(Boolean);
-            historyTemp.push(...validHistory);
-          }
-        } catch (err) {
-          console.warn("Fast fetch error:", err);
+          const resolvedHistory = await Promise.all(historyPromises);
+          historyTemp.push(...resolvedHistory.filter(Boolean));
         }
-
-        // DEDUPLICATION & SORTING
-        const uniqueHistory = Array.from(
-          new Map(
-            historyTemp.map((item) => [
-              `${item.test.id}_${item.sub.timestamp || 0}_${item.sub.score ?? 0}`,
-              item,
-            ]),
-          ).values(),
-        );
-        uniqueHistory.sort(
-          (a, b) => (b.sub.timestamp || 0) - (a.sub.timestamp || 0),
-        );
-
-        setMyHistory(uniqueHistory);
-      } catch (error) {
-        console.error("Error fetching history:", error);
-      } finally {
-        setFetchingResults(false);
+      } catch (err) {
+        console.warn("Fast fetch error:", err);
       }
+
+      const uniqueHistory = Array.from(
+        new Map(
+          historyTemp.map((item) => [
+            `${item.test.id}_${item.sub.timestamp || 0}_${item.sub.score ?? 0}`,
+            item,
+          ]),
+        ).values(),
+      );
+      uniqueHistory.sort(
+        (a, b) => (b.sub.timestamp || 0) - (a.sub.timestamp || 0),
+      );
+
+      setSwrCache(uid, "student_results_list", uniqueHistory);
+      if (
+        hasCollectionChanged(
+          historyRef.current,
+          uniqueHistory,
+          resultListFingerprint,
+        )
+      ) {
+        setMyHistory(uniqueHistory);
+      }
+    } catch (error) {
+      console.error("Error fetching history:", error);
+    } finally {
+      setFetchingResults(false);
+      endSync("student_results", true);
+    }
+  };
+
+  useEffect(() => {
+    const uid = currentUser?.uid;
+    if (!uid) {
+      Promise.resolve().then(() => setFetchingResults(false));
+      return undefined;
+    }
+
+    let isCancelled = false;
+    Promise.resolve().then(() => {
+      if (isCancelled) return;
+      const savedUi = readRouteUiState(`student_results::${uid}`);
+      if (savedUi) {
+        if (typeof savedUi.searchQuery === "string") setSearchQuery(savedUi.searchQuery);
+        if (savedUi.statusFilter) setStatusFilter(savedUi.statusFilter);
+        if (savedUi.selectedSubject) setSelectedSubject(savedUi.selectedSubject);
+        if (savedUi.sortBy) setSortBy(savedUi.sortBy);
+        if (savedUi.openCardId !== undefined) setOpenCardId(savedUi.openCardId);
+        if (savedUi.filter) setFilter(savedUi.filter);
+        if (savedUi.sectionFilter) setSectionFilter(savedUi.sectionFilter);
+        if (Number.isFinite(savedUi.scrollY) && savedUi.scrollY > 0) {
+          requestAnimationFrame(() =>
+            window.scrollTo({ top: savedUi.scrollY, behavior: "instant" }),
+          );
+        }
+      }
+      uiHydratedRef.current = true;
+
+      const cached = getSwrCache(uid, "student_results_list");
+      if (Array.isArray(cached) && cached.length > 0) {
+        setMyHistory(cached);
+        setFetchingResults(false);
+        syncStudentHistory(uid, { silent: true });
+      } else {
+        syncStudentHistory(uid, { silent: false });
+      }
+    });
+
+    // Live listener detects examiner result publication & new attempts immediately without page reload
+    let skipFirst = true;
+    const unsub = onValue(ref(database, `user_submissions/${uid}`), () => {
+      if (skipFirst) {
+        skipFirst = false;
+        return;
+      }
+      if (!isCancelled) syncStudentHistory(uid, { silent: true });
+    });
+
+    return () => {
+      isCancelled = true;
+      unsub();
     };
-    fetchStudentHistory();
-  }, [currentUser]);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [currentUser?.uid]);
+
+  useEffect(() => {
+    if (!currentUser?.uid || !uiHydratedRef.current) return;
+    writeRouteUiState(`student_results::${currentUser.uid}`, {
+      searchQuery,
+      statusFilter,
+      selectedSubject,
+      sortBy,
+      openCardId,
+      filter,
+      sectionFilter,
+      scrollY: typeof window !== "undefined" ? window.scrollY : 0,
+    });
+  }, [
+    currentUser?.uid,
+    searchQuery,
+    statusFilter,
+    selectedSubject,
+    sortBy,
+    openCardId,
+    filter,
+    sectionFilter,
+  ]);
+
+  useEffect(() => {
+    if (!currentUser?.uid || typeof window === "undefined") return undefined;
+    const uid = currentUser.uid;
+    const onHide = () => {
+      writeRouteUiState(`student_results::${uid}`, {
+        searchQuery,
+        statusFilter,
+        selectedSubject,
+        sortBy,
+        openCardId,
+        filter,
+        sectionFilter,
+        scrollY: window.scrollY,
+      });
+    };
+    window.addEventListener("pagehide", onHide);
+    return () => window.removeEventListener("pagehide", onHide);
+  }, [
+    currentUser?.uid,
+    searchQuery,
+    statusFilter,
+    selectedSubject,
+    sortBy,
+    openCardId,
+    filter,
+    sectionFilter,
+  ]);
+
+  useSilentRefreshHandler("student_results", async () => {
+    if (currentUser?.uid) {
+      setNowTick(Date.now());
+      await syncStudentHistory(currentUser.uid, { silent: true });
+    }
+  });
 
   // ⚡ ON-DEMAND HEAVY FETCH (UNBREAKABLE & 100% ACCURATE POINTER)
   const handleOpenReport = async (historyItem, idx, e) => {
@@ -1193,25 +1323,42 @@ export default function StudentResults() {
                         <>
                           <div>
                             <div className="text-[10px] font-bold uppercase tracking-wider text-slate-400">
-                              Score
+                              {h.test.scoreVis === "hide" ? "Result" : "Score"}
                             </div>
-                            <div className="text-base sm:text-lg font-black text-slate-900 leading-none mt-0.5">
-                              {validScore}{" "}
-                              <span className="text-xs font-semibold text-slate-400">
-                                / {validTotal}
-                              </span>
-                              <span
-                                className={`ml-1.5 text-[10px] font-black px-1.5 py-0.5 rounded ${
-                                  pct >= 75
-                                    ? "bg-emerald-50 text-emerald-700"
-                                    : pct >= 40
-                                      ? "bg-amber-50 text-amber-700"
-                                      : "bg-rose-50 text-rose-700"
-                                }`}
-                              >
-                                {pct}%
-                              </span>
-                            </div>
+                            {h.test.scoreVis === "hide" ? (
+                              <div className="mt-1">
+                                <span
+                                  className={`inline-flex items-center gap-1 text-xs font-black px-2.5 py-0.5 rounded-lg border ${
+                                    pct >= 40
+                                      ? "bg-emerald-50 text-emerald-700 border-emerald-200"
+                                      : "bg-rose-50 text-rose-700 border-rose-200"
+                                  }`}
+                                >
+                                  <i
+                                    className={`ti ${pct >= 40 ? "ti-circle-check" : "ti-circle-x"} text-xs`}
+                                  ></i>
+                                  {pct >= 40 ? "PASS" : "FAIL"}
+                                </span>
+                              </div>
+                            ) : (
+                              <div className="text-base sm:text-lg font-black text-slate-900 leading-none mt-0.5">
+                                {validScore}{" "}
+                                <span className="text-xs font-semibold text-slate-400">
+                                  / {validTotal}
+                                </span>
+                                <span
+                                  className={`ml-1.5 text-[10px] font-black px-1.5 py-0.5 rounded ${
+                                    pct >= 75
+                                      ? "bg-emerald-50 text-emerald-700"
+                                      : pct >= 40
+                                        ? "bg-amber-50 text-amber-700"
+                                        : "bg-rose-50 text-rose-700"
+                                  }`}
+                                >
+                                  {pct}%
+                                </span>
+                              </div>
+                            )}
                           </div>
 
                           <div className="flex items-center gap-1.5">
@@ -1306,10 +1453,16 @@ export default function StudentResults() {
                             </div>
                             <div>
                               <div className="text-[10px] font-bold uppercase text-slate-400">
-                                Accuracy & Score
+                                {h.test.scoreVis === "hide"
+                                  ? "Outcome"
+                                  : "Accuracy & Score"}
                               </div>
                               <div className="text-xs font-bold text-slate-800">
-                                {validScore} of {validTotal} Marks ({pct}%)
+                                {h.test.scoreVis === "hide"
+                                  ? pct >= 40
+                                    ? "Qualified (Marks Hidden)"
+                                    : "Did Not Qualify (Marks Hidden)"
+                                  : `${validScore} of ${validTotal} Marks (${pct}%)`}
                               </div>
                             </div>
                           </div>
@@ -1513,8 +1666,19 @@ export default function StudentResults() {
                 border: "2px dashed rgba(255,255,255,0.4)",
               }}
             ></div>
-            <div className="hero-score-val">{sub.score}</div>
-            <div className="hero-score-lbl">/ {test.totalMarks}</div>
+            {test.scoreVis === "hide" ? (
+              <>
+                <div className="hero-score-val" style={{ fontSize: "22px" }}>
+                  {pct >= 40 ? "PASS" : "FAIL"}
+                </div>
+                <div className="hero-score-lbl">Marks Hidden</div>
+              </>
+            ) : (
+              <>
+                <div className="hero-score-val">{sub.score}</div>
+                <div className="hero-score-lbl">/ {test.totalMarks}</div>
+              </>
+            )}
           </div>
         </div>
 
@@ -1554,16 +1718,22 @@ export default function StudentResults() {
             }}
           >
             <i className="ti ti-activity" style={{ fontSize: "14px" }}></i>{" "}
-            {pct}% &bull;{" "}
-            {pct >= 90
-              ? "Excellent"
-              : pct >= 75
-                ? "Great Job"
-                : pct >= 50
-                  ? "Good Effort"
-                  : pct >= 35
-                    ? "Keep Practicing"
-                    : "Needs Work"}
+            {test.scoreVis === "hide" ? (
+              <>{pct >= 40 ? "Pass" : "Needs Work"}</>
+            ) : (
+              <>
+                {pct}% &bull;{" "}
+                {pct >= 90
+                  ? "Excellent"
+                  : pct >= 75
+                    ? "Great Job"
+                    : pct >= 50
+                      ? "Good Effort"
+                      : pct >= 35
+                        ? "Keep Practicing"
+                        : "Needs Work"}
+              </>
+            )}
           </div>
 
           {pct >= 75 && (

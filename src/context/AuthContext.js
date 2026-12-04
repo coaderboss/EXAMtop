@@ -1,10 +1,23 @@
 // src/context/AuthContext.js
 'use client';
-import { createContext, useContext, useState, useEffect } from 'react';
+import { createContext, useContext, useState, useEffect, useRef } from 'react';
 import { auth, database } from '../lib/firebase';
 import { onAuthStateChanged, signInWithPopup, GoogleAuthProvider, signOut, signInWithEmailAndPassword, createUserWithEmailAndPassword, sendEmailVerification, sendPasswordResetEmail } from 'firebase/auth';
 import { ref, get, set } from 'firebase/database';
 import { useRouter } from 'next/navigation';
+import {
+  AUTH_SNAPSHOT_KEY,
+  beginSync,
+  endSync,
+  readAuthSnapshot,
+  saveAuthSnapshot,
+  clearAuthSnapshot,
+  clearAllSessionData,
+  setActiveCacheUid,
+  initCrossTabSync,
+  broadcastAuthChange,
+  useSilentRefreshHandler,
+} from '../lib/silentCache';
 
 const AuthContext = createContext();
 
@@ -14,80 +27,227 @@ export const AuthProvider = ({ children }) => {
   const [currentUser, setCurrentUser] = useState(null);
   const [userRole, setUserRole] = useState(null);
   const [loading, setLoading] = useState(true);
+  const [isRevalidating, setIsRevalidating] = useState(false);
   const router = useRouter();
 
- useEffect(() => {
+  const userRoleRef = useRef(userRole);
+  const currentUidRef = useRef(null);
+  const firebaseResolvedRef = useRef(false);
+
+  useEffect(() => {
+    userRoleRef.current = userRole;
+  }, [userRole]);
+
+  useEffect(() => {
+    currentUidRef.current = currentUser?.uid || null;
+  }, [currentUser]);
+
+  const buildSafeUser = (user, userData) => ({
+    uid: user.uid,
+    email: user.email,
+    photoURL: user.photoURL,
+    displayName:
+      userData?.legalName ||
+      user.displayName ||
+      (user.email ? user.email.split('@')[0] : 'User'),
+    role: userData?.role || 'student',
+    profileLocked: userData?.profileLocked || false,
+    rollNo: userData?.rollNo || null,
+    examinerId: userData?.examinerId || null,
+    available_quota:
+      userData?.available_quota !== undefined ? userData.available_quota : 3,
+    free_tokens: userData?.free_tokens,
+    premium_tokens: userData?.premium_tokens,
+    is_unlimited: userData?.is_unlimited || false,
+  });
+
+  // 0ms-perceived client display rehydration (runs post-mount in microtask -> 0 SSR hydration mismatch)
+  // + cross-tab logout listener so signing out in one tab clears all tabs instantly
+  useEffect(() => {
+    let cancelled = false;
+    Promise.resolve().then(() => {
+      if (cancelled || firebaseResolvedRef.current) return;
+      const cached = readAuthSnapshot();
+      if (cached) {
+        setActiveCacheUid(cached.uid);
+        setCurrentUser(cached);
+        setUserRole(cached.role);
+        setLoading(false);
+        setIsRevalidating(true);
+      }
+    });
+
+    const handleStorage = (e) => {
+      if (e.key === AUTH_SNAPSHOT_KEY && !e.newValue) {
+        clearAllSessionData();
+        setActiveCacheUid(null);
+        setCurrentUser(null);
+        setUserRole(null);
+        setLoading(false);
+        setIsRevalidating(false);
+      }
+    };
+    const unsubscribeCrossTab = initCrossTabSync({
+      onAuthInvalidated: () => {
+        clearAllSessionData();
+        setActiveCacheUid(null);
+        setCurrentUser(null);
+        setUserRole(null);
+        setLoading(false);
+        setIsRevalidating(false);
+      },
+    });
+    if (typeof window !== 'undefined') {
+      window.addEventListener('storage', handleStorage);
+    }
+    return () => {
+      cancelled = true;
+      unsubscribeCrossTab();
+      if (typeof window !== 'undefined') {
+        window.removeEventListener('storage', handleStorage);
+      }
+    };
+  }, []);
+
+  // Live silent profile/quota revalidation callable by global Sync button or visibility change
+  useSilentRefreshHandler('auth_profile', async () => {
+    const liveUser = auth.currentUser;
+    if (!liveUser || liveUser.isAnonymous) return;
+    try {
+      const snapshot = await get(ref(database, `users/${liveUser.uid}`));
+      if (snapshot.exists()) {
+        const safeUser = buildSafeUser(liveUser, snapshot.val());
+        setActiveCacheUid(liveUser.uid);
+        saveAuthSnapshot(safeUser);
+        setUserRole(safeUser.role);
+        setCurrentUser(safeUser);
+      }
+    } catch {
+      // Keep current display state intact on transient network failure
+    }
+  });
+
+  useEffect(() => {
     const unsubscribe = onAuthStateChanged(auth, async (user) => {
-      if (user) {
-        // 🛡️ THE FIX: Security Guard ko VIP Pass ke baare me batao
-        const isOfficialAccount = user.email && user.email.toLowerCase().endsWith('@examitop.in');
+      firebaseResolvedRef.current = true;
+      beginSync('auth');
 
-        // Agar naya email user hai, verify nahi hai, AUR official (@ExamiTop.in) account nahi hai, tabhi block karo!
-        if (user.providerData.some(p => p.providerId === 'password') && !user.emailVerified && !isOfficialAccount) {
-           setCurrentUser(null);
-           setUserRole(null);
-           setLoading(false);
-           return; 
-        }
+      try {
+        if (user) {
+          // 🛡️ Security Guard: only @examitop.in bypasses email verification check
+          const isOfficialAccount =
+            user.email && user.email.toLowerCase().endsWith('@examitop.in');
 
-        try {
-          const userRef = ref(database, `users/${user.uid}`);
-          const snapshot = await get(userRef);
-          
-          if (snapshot.exists()) {
-            const userData = snapshot.val();
-            setUserRole(userData.role);
-            
-            // 🛡️ THE FIX: Do NOT mutate the Firebase User object. Create a new safe object for React state.
+          if (
+            user.providerData.some((p) => p.providerId === 'password') &&
+            !user.emailVerified &&
+            !isOfficialAccount
+          ) {
+            clearAuthSnapshot();
+            clearAllSessionData();
+            setActiveCacheUid(null);
+            setCurrentUser(null);
+            setUserRole(null);
+            setLoading(false);
+            setIsRevalidating(false);
+            return;
+          }
+
+          if (user.isAnonymous) {
+            clearAuthSnapshot();
+            setActiveCacheUid(user.uid);
+            setUserRole('student');
             setCurrentUser({
+              uid: user.uid,
+              email: null,
+              displayName: 'Guest Student',
+              role: 'student',
+              isAnonymous: true,
+            });
+            setLoading(false);
+            setIsRevalidating(false);
+            return;
+          }
+
+          if (currentUidRef.current && currentUidRef.current !== user.uid) {
+            clearAllSessionData();
+            broadcastAuthChange('AUTH_SWITCH', user.uid, 'account_switched');
+          }
+
+          try {
+            const userRef = ref(database, `users/${user.uid}`);
+            const snapshot = await get(userRef);
+
+            if (snapshot.exists()) {
+              const safeUser = buildSafeUser(user, snapshot.val());
+              setActiveCacheUid(user.uid);
+              saveAuthSnapshot(safeUser);
+              setUserRole(safeUser.role);
+              setCurrentUser(safeUser);
+            } else {
+              const defaultRole = 'student';
+              const defaultName =
+                user.displayName ||
+                (user.email ? user.email.split('@')[0] : 'User');
+
+              await set(userRef, {
+                name: defaultName,
+                email: user.email || '',
+                uid: user.uid,
+                role: defaultRole,
+                profileLocked: false,
+                available_quota: 3,
+                is_unlimited: false,
+              });
+
+              const newUserObj = {
                 uid: user.uid,
                 email: user.email,
                 photoURL: user.photoURL,
-                displayName: userData.legalName || user.displayName, 
-                role: userData.role,
-                profileLocked: userData.profileLocked || false,
-                rollNo: userData.rollNo || null,
-                examinerId: userData.examinerId || null,
-                available_quota: userData.available_quota !== undefined ? userData.available_quota : 3, 
-                is_unlimited: userData.is_unlimited || false 
-            });
-          } else {
-            const defaultRole = 'student'; 
-            
-            await set(userRef, {
-              name: user.email.split('@')[0], 
-              email: user.email,
-              uid: user.uid,
-              role: defaultRole,
-              profileLocked: false,
-              available_quota: 3,
-              is_unlimited: false
-            });
-
-            setUserRole(defaultRole); 
-            setCurrentUser({ 
-              uid: user.uid, 
-              email: user.email, 
-              displayName: user.email.split('@')[0], 
-              role: defaultRole,
-              profileLocked: false 
-            });
+                displayName: defaultName,
+                role: defaultRole,
+                profileLocked: false,
+                available_quota: 3,
+                is_unlimited: false,
+              };
+              setActiveCacheUid(user.uid);
+              saveAuthSnapshot(newUserObj);
+              setUserRole(defaultRole);
+              setCurrentUser(newUserObj);
+            }
+          } catch (err) {
+            console.error('Error fetching role:', err);
+            const cachedSameUser = readAuthSnapshot();
+            if (cachedSameUser && cachedSameUser.uid === user.uid) {
+              setActiveCacheUid(user.uid);
+              setUserRole(cachedSameUser.role);
+              setCurrentUser(cachedSameUser);
+            } else {
+              setUserRole('student');
+              setCurrentUser(user);
+            }
           }
-        } catch (err) {
-          console.error("Error fetching role:", err);
-          setUserRole('student');
-          setCurrentUser(user);
-        }
-      } else {
-        if (userRole !== 'guest') {
+        } else {
+          if (userRoleRef.current !== 'guest') {
+            const hadUid = currentUidRef.current;
+            clearAuthSnapshot();
+            clearAllSessionData();
+            setActiveCacheUid(null);
             setCurrentUser(null);
             setUserRole(null);
+            if (hadUid) {
+              broadcastAuthChange('AUTH_LOGOUT', null, 'firebase_signout');
+            }
+          }
         }
+      } finally {
+        setLoading(false);
+        setIsRevalidating(false);
+        endSync('auth', true);
       }
-      setLoading(false);
     });
     return () => unsubscribe();
-  }, [userRole]);
+  }, []);
 
   // --- GOOGLE LOGIN ---
   const loginWithGoogle = async (intendedRole = 'student') => {
@@ -128,14 +288,21 @@ export const AuthProvider = ({ children }) => {
         legalName = userData.legalName;
       }
 
-      //  Force Override
-      setCurrentUser({
-          uid: user.uid,
-          email: user.email,
-          displayName: isLocked ? legalName : user.displayName,
-          role: finalRole,
-          profileLocked: isLocked
-      });
+      //  Force Override & cache display snapshot
+      const loggedInObj = {
+        uid: user.uid,
+        email: user.email,
+        photoURL: user.photoURL,
+        displayName: isLocked ? legalName : user.displayName,
+        role: finalRole,
+        profileLocked: isLocked,
+      };
+      if (currentUidRef.current && currentUidRef.current !== user.uid) {
+        broadcastAuthChange('AUTH_SWITCH', user.uid, 'google_login_switch');
+      }
+      setActiveCacheUid(user.uid);
+      saveAuthSnapshot(loggedInObj);
+      setCurrentUser(loggedInObj);
       setUserRole(finalRole);
 
       //  SMART REDIRECT: Admin ko aur verify ho chuke logo ko seedha unki jagah bhejo
@@ -238,20 +405,28 @@ export const AuthProvider = ({ children }) => {
   };
 
   const loginAsGuest = () => {
+      clearAuthSnapshot();
+      clearAllSessionData();
+      setActiveCacheUid(null);
+      broadcastAuthChange('AUTH_LOGOUT', null, 'guest_session');
       setCurrentUser({ uid: 'guest_' + Date.now(), displayName: 'Guest User', email: 'guest@examitop.local', profileLocked: true });
       setUserRole('guest');
       setTimeout(() => router.push('/student'), 300);
   };
 
   const logout = async () => {
-    if (userRole !== 'guest') await signOut(auth);
+    clearAuthSnapshot();
+    clearAllSessionData();
+    setActiveCacheUid(null);
+    broadcastAuthChange('AUTH_LOGOUT', null, 'explicit_logout');
+    if (userRoleRef.current !== 'guest') await signOut(auth);
     setCurrentUser(null);
     setUserRole(null);
     router.push('/');
   };
 
   return (
-    <AuthContext.Provider value={{ currentUser, userRole, loading, loginWithGoogle, loginWithEmail, registerWithEmail, resetPassword, loginAsGuest, logout }}>
+    <AuthContext.Provider value={{ currentUser, userRole, loading, isRevalidating, loginWithGoogle, loginWithEmail, registerWithEmail, resetPassword, loginAsGuest, logout }}>
       {children}
     </AuthContext.Provider>
   );

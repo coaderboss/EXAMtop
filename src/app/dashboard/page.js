@@ -7,6 +7,15 @@ import { useRouter } from "next/navigation";
 import { database } from "../../lib/firebase";
 import { ref, get } from "firebase/database";
 import { motion, AnimatePresence } from "framer-motion";
+import {
+  beginSync,
+  endSync,
+  getSwrCache,
+  setSwrCache,
+  readRouteUiState,
+  writeRouteUiState,
+  useSilentRefreshHandler,
+} from "../../lib/silentCache";
 
 // --- ANIMATION VARIANTS ---
 const containerVariants = {
@@ -44,14 +53,19 @@ export default function ExaminerDashboard() {
   const [isFetching, setIsFetching] = useState(true);
   const [isFabOpen, setIsFabOpen] = useState(false);
   const [copiedCode, setCopiedCode] = useState(false);
-  const [copiedJoinLink, setCopiedJoinLink] = useState(null);
-  const [copiedRescueLink, setCopiedRescueLink] = useState(null);
   const [filterTab, setFilterTab] = useState("all"); // 'all', 'live', 'scheduled'
+  const [nowMs, setNowMs] = useState(() => Date.now());
 
   // Calendar States
   const [currentMonthDate, setCurrentMonthDate] = useState(new Date());
   const [selectedDate, setSelectedDate] = useState(new Date());
   const calendarScrollRef = useRef(null);
+  const copyTimerRef = useRef(null);
+  const uiStateHydratedRef = useRef(false);
+
+  useEffect(() => {
+    return () => clearTimeout(copyTimerRef.current);
+  }, []);
 
   // Security Bouncer
   useEffect(() => {
@@ -63,31 +77,121 @@ export default function ExaminerDashboard() {
     }
   }, [currentUser, userRole, authLoading, router]);
 
-  // Fetch Data (Tokens, Followers & Tests)
-  useEffect(() => {
-    if (currentUser) {
-      get(ref(database, `users/${currentUser.uid}`)).then((snap) => {
-        if (snap.exists()) {
-          const data = snap.val();
-          setTokens({
+  const syncDashboardProfile = async (uid) => {
+    if (!uid) return;
+    beginSync("dashboard_profile");
+    try {
+      const snap = await get(ref(database, `users/${uid}`));
+      if (snap.exists()) {
+        const data = snap.val();
+        const profileObj = {
+          tokens: {
             free:
               data.free_tokens !== undefined
                 ? data.free_tokens
                 : Math.min(3, data.available_quota || 0),
             premium: data.premium_tokens || 0,
             unlimited: data.is_unlimited || data.plan === "unlimited",
-          });
+          },
+          followersCount: data.followerCount || 0,
+          examinerCode:
+            data.examinerId || data.rollNo || data.examinerCode || "",
+        };
+        setTokens(profileObj.tokens);
+        setFollowersCount(profileObj.followersCount);
+        setExaminerCode(profileObj.examinerCode);
+        setSwrCache(uid, "dashboard_profile", profileObj);
+      }
+    } catch {
+      // Preserve cached profile on transient offline glitch
+    } finally {
+      endSync("dashboard_profile", true);
+    }
+  };
 
-          setFollowersCount(data.followerCount || 0);
-          setExaminerCode(
-            data.examinerId || data.rollNo || data.examinerCode || ""
+  // SWR Instant Hydration + Background Sync + UI State Resume
+  useEffect(() => {
+    if (!currentUser?.uid) return;
+    let isCancelled = false;
+    const uid = currentUser.uid;
+
+    Promise.resolve().then(() => {
+      if (isCancelled) return;
+      const savedUi = readRouteUiState(`examiner_dashboard::${uid}`);
+      if (savedUi) {
+        if (savedUi.filterTab) setFilterTab(savedUi.filterTab);
+        if (savedUi.selectedDateMs) setSelectedDate(new Date(savedUi.selectedDateMs));
+        if (savedUi.monthDateMs) setCurrentMonthDate(new Date(savedUi.monthDateMs));
+        if (Number.isFinite(savedUi.scrollY) && savedUi.scrollY > 0) {
+          requestAnimationFrame(() =>
+            window.scrollTo({ top: savedUi.scrollY, behavior: "instant" }),
           );
         }
-      });
+      }
+      uiStateHydratedRef.current = true;
 
-      fetchMyTests(currentUser.uid).finally(() => setIsFetching(false));
-    }
-  }, [currentUser]);
+      const cachedProfile = getSwrCache(uid, "dashboard_profile");
+      if (cachedProfile) {
+        if (cachedProfile.tokens) setTokens(cachedProfile.tokens);
+        if (cachedProfile.followersCount !== undefined) {
+          setFollowersCount(cachedProfile.followersCount);
+        }
+        if (cachedProfile.examinerCode !== undefined) {
+          setExaminerCode(cachedProfile.examinerCode);
+        }
+      }
+
+      if (cachedProfile || tests.length > 0 || getSwrCache(uid, "examiner_tests")) {
+        setIsFetching(false);
+      }
+
+      syncDashboardProfile(uid);
+      fetchMyTests(uid).finally(() => {
+        if (!isCancelled) setIsFetching(false);
+      });
+    });
+
+    return () => {
+      isCancelled = true;
+    };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [currentUser?.uid]);
+
+  // Persist UI filter/date state & flush scrollY on pagehide
+  useEffect(() => {
+    if (!currentUser?.uid || !uiStateHydratedRef.current) return;
+    const uid = currentUser.uid;
+    writeRouteUiState(`examiner_dashboard::${uid}`, {
+      filterTab,
+      selectedDateMs: selectedDate.getTime(),
+      monthDateMs: currentMonthDate.getTime(),
+      scrollY: typeof window !== "undefined" ? window.scrollY : 0,
+    });
+  }, [currentUser?.uid, filterTab, selectedDate, currentMonthDate]);
+
+  useEffect(() => {
+    if (!currentUser?.uid || typeof window === "undefined") return undefined;
+    const uid = currentUser.uid;
+    const saveScroll = () => {
+      writeRouteUiState(`examiner_dashboard::${uid}`, {
+        filterTab,
+        selectedDateMs: selectedDate.getTime(),
+        monthDateMs: currentMonthDate.getTime(),
+        scrollY: window.scrollY,
+      });
+    };
+    window.addEventListener("pagehide", saveScroll);
+    return () => window.removeEventListener("pagehide", saveScroll);
+  }, [currentUser?.uid, filterTab, selectedDate, currentMonthDate]);
+
+  useSilentRefreshHandler("examiner_dashboard", async () => {
+    if (!currentUser?.uid) return;
+    setNowMs(Date.now());
+    await Promise.allSettled([
+      syncDashboardProfile(currentUser.uid),
+      fetchMyTests(currentUser.uid, { force: true }),
+    ]);
+  });
 
   // Auto-scroll calendar on month change
   useEffect(() => {
@@ -112,32 +216,8 @@ export default function ExaminerDashboard() {
     if (!examinerCode) return;
     navigator.clipboard.writeText(examinerCode);
     setCopiedCode(true);
-    setTimeout(() => setCopiedCode(false), 2000);
-  };
-
-  const handleCopyJoinLink = (e, testCode, testId) => {
-    if (e) e.stopPropagation();
-    if (!testCode) return;
-    const link =
-      typeof window !== "undefined"
-        ? `${window.location.origin}/student?code=${testCode}`
-        : `https://examitop.com/student?code=${testCode}`;
-    navigator.clipboard.writeText(link);
-    setCopiedJoinLink(testId || testCode);
-    setTimeout(() => setCopiedJoinLink(null), 2000);
-  };
-
-  const handleCopyRescueLink = (e, testCode, testId) => {
-    if (e) e.stopPropagation();
-    const link =
-      typeof window !== "undefined"
-        ? testCode
-          ? `${window.location.origin}/student?code=${testCode}&rescue=true`
-          : `${window.location.origin}/student?rescue=true`
-        : `https://examitop.com/student?rescue=true`;
-    navigator.clipboard.writeText(link);
-    setCopiedRescueLink(testId || testCode || "universal");
-    setTimeout(() => setCopiedRescueLink(null), 2500);
+    clearTimeout(copyTimerRef.current);
+    copyTimerRef.current = setTimeout(() => setCopiedCode(false), 2000);
   };
 
   // Dynamic Greeting based on time of day
@@ -149,8 +229,10 @@ export default function ExaminerDashboard() {
   }, []);
 
   // --- DATA CALCULATIONS ---
-  const now = Date.now();
-  const validTests = tests.filter((t) => !t.isDeletedByExaminer);
+  const validTests = useMemo(
+    () => tests.filter((t) => !t.isDeletedByExaminer),
+    [tests],
+  );
 
   const getExamStatus = (t) => {
     const openTime = t.openDate ? new Date(t.openDate).getTime() : null;
@@ -160,13 +242,13 @@ export default function ExaminerDashboard() {
       ? new Date(t.expiryDate).getTime()
       : null;
 
-    if (openTime && now < openTime) return "upcoming";
-    if (t.isActive === false || (closeTime && now > closeTime)) return "closed";
+    if (openTime && nowMs < openTime) return "upcoming";
+    if (t.isActive === false || (closeTime && nowMs > closeTime)) return "closed";
     return "live";
   };
 
   const scheduledExams = validTests
-    .filter((t) => t.openDate && new Date(t.openDate).getTime() > now)
+    .filter((t) => t.openDate && new Date(t.openDate).getTime() > nowMs)
     .sort((a, b) => new Date(a.openDate) - new Date(b.openDate));
 
   const activeExams = validTests.filter((t) => getExamStatus(t) === "live");
@@ -196,12 +278,25 @@ export default function ExaminerDashboard() {
   );
 
   // Filtered assessments list
-  const filteredAssessments = validTests.filter((t) => {
-    const st = getExamStatus(t);
-    if (filterTab === "live") return st === "live";
-    if (filterTab === "scheduled") return st === "upcoming";
-    return true;
-  });
+  const filteredAssessments = useMemo(() => {
+    return validTests.filter((t) => {
+      const openTime = t.openDate ? new Date(t.openDate).getTime() : null;
+      const closeTime = t.closeDate
+        ? new Date(t.closeDate).getTime()
+        : t.expiryDate
+        ? new Date(t.expiryDate).getTime()
+        : null;
+      const st =
+        openTime && nowMs < openTime
+          ? "upcoming"
+          : t.isActive === false || (closeTime && nowMs > closeTime)
+            ? "closed"
+            : "live";
+      if (filterTab === "live") return st === "live";
+      if (filterTab === "scheduled") return st === "upcoming";
+      return true;
+    });
+  }, [validTests, filterTab, nowMs]);
 
   // EXACTLY TOP 3 RECENT TESTS (User explicit requirement)
   const recentAssessments = useMemo(() => {
@@ -217,13 +312,13 @@ export default function ExaminerDashboard() {
       const testExpiry = t.closeDate || t.expiryDate;
       if (testExpiry) {
         const expiryTime = new Date(testExpiry).getTime();
-        if (!isNaN(expiryTime) && now - expiryTime > 18 * 60 * 60 * 1000) {
+        if (!isNaN(expiryTime) && nowMs - expiryTime > 18 * 60 * 60 * 1000) {
           return false;
         }
       }
       return true;
     });
-  }, [validTests, now]);
+  }, [validTests, nowMs]);
 
   // Subject Stats
   const subCounts = {};
@@ -458,25 +553,6 @@ export default function ExaminerDashboard() {
               <span>Vault</span>
               <span className="px-1.5 py-0.5 rounded-md text-[10px] font-black bg-slate-200 text-slate-700">
                 {validTests.length}
-              </span>
-            </button>
-
-            <button
-              onClick={(e) => handleCopyRescueLink(e, null, "universal")}
-              className="col-span-2 sm:col-span-1 inline-flex items-center justify-center gap-1.5 sm:gap-2 px-3 py-2.5 sm:px-4 sm:py-3 rounded-xl sm:rounded-2xl text-xs sm:text-sm font-bold text-amber-900 bg-amber-50 hover:bg-amber-100 border border-amber-200/90 transition-all active:scale-95 cursor-pointer shadow-2xs"
-              title="Copy Emergency Auto-Rescue link for any student with stuck or unsubmitted exam"
-            >
-              <i
-                className={`ti ${
-                  copiedRescueLink === "universal"
-                    ? "ti-check text-emerald-600 font-black"
-                    : "ti-lifebuoy text-amber-600"
-                } text-sm sm:text-base`}
-              ></i>
-              <span>
-                {copiedRescueLink === "universal"
-                  ? "Rescue Link Copied!"
-                  : "Auto-Rescue Link"}
               </span>
             </button>
 
@@ -871,47 +947,7 @@ export default function ExaminerDashboard() {
                           </div>
                         </div>
 
-                        <div className="flex items-center gap-2 w-full sm:w-auto justify-end shrink-0 border-t sm:border-t-0 pt-2 sm:pt-0 border-slate-100 flex-wrap">
-                          <button
-                            type="button"
-                            onClick={(e) => handleCopyJoinLink(e, t.code, t.id)}
-                            className="px-3 py-2 rounded-xl bg-white hover:bg-slate-50 text-slate-700 font-bold text-xs border border-slate-200 shadow-2xs flex items-center gap-1.5 transition-all active:scale-95 cursor-pointer"
-                            title="Copy direct join link for students"
-                          >
-                            <i
-                              className={`ti ${
-                                copiedJoinLink === (t.id || t.code)
-                                  ? "ti-check text-emerald-600 font-black"
-                                  : "ti-link text-blue-600"
-                              } text-xs`}
-                            ></i>
-                            <span>
-                              {copiedJoinLink === (t.id || t.code)
-                                ? "Copied!"
-                                : "Copy Link"}
-                            </span>
-                          </button>
-
-                          <button
-                            type="button"
-                            onClick={(e) => handleCopyRescueLink(e, t.code, t.id)}
-                            className="px-3 py-2 rounded-xl bg-amber-50 hover:bg-amber-100 text-amber-900 font-bold text-xs border border-amber-200/80 shadow-2xs flex items-center gap-1.5 transition-all active:scale-95 cursor-pointer"
-                            title="Copy Emergency Auto-Submit / Rescue link for stuck submissions"
-                          >
-                            <i
-                              className={`ti ${
-                                copiedRescueLink === (t.id || t.code)
-                                  ? "ti-check text-emerald-600 font-black"
-                                  : "ti-lifebuoy text-amber-600"
-                              } text-xs`}
-                            ></i>
-                            <span>
-                              {copiedRescueLink === (t.id || t.code)
-                                ? "Rescue Copied!"
-                                : "Rescue Link"}
-                            </span>
-                          </button>
-
+                        <div className="flex items-center gap-2 w-full sm:w-auto justify-end shrink-0 border-t sm:border-t-0 pt-2 sm:pt-0 border-slate-100">
                           <button
                             onClick={() => jumpToTestVault(t.id)}
                             className="w-full sm:w-auto px-3.5 py-2 sm:px-4 sm:py-2.5 rounded-xl bg-gradient-to-r from-indigo-600 to-blue-600 hover:from-indigo-700 hover:to-blue-700 text-white font-black text-xs transition-all active:scale-95 flex items-center justify-center gap-1.5 cursor-pointer shadow-sm shadow-indigo-500/25 group/btn"
@@ -1136,48 +1172,8 @@ export default function ExaminerDashboard() {
                         </div>
                       </div>
 
-                      {/* Right Side: Quick Action Buttons */}
-                      <div className="flex items-center gap-2 justify-end border-t md:border-t-0 pt-2.5 md:pt-0 border-slate-100 shrink-0 flex-wrap">
-                        <button
-                          type="button"
-                          onClick={(e) => handleCopyJoinLink(e, t.code, t.id)}
-                          className="px-3 py-2 rounded-xl bg-slate-50 hover:bg-blue-50 text-slate-700 hover:text-blue-700 font-bold text-xs border border-slate-200 transition-all active:scale-95 flex items-center gap-1.5 cursor-pointer shadow-2xs"
-                          title="Copy direct join link for students"
-                        >
-                          <i
-                            className={`ti ${
-                              copiedJoinLink === (t.id || t.code)
-                                ? "ti-check text-emerald-600 font-black"
-                                : "ti-link text-slate-400 group-hover:text-blue-600"
-                            } text-xs`}
-                          ></i>
-                          <span>
-                            {copiedJoinLink === (t.id || t.code)
-                              ? "Copied!"
-                              : "Copy Link"}
-                          </span>
-                        </button>
-
-                        <button
-                          type="button"
-                          onClick={(e) => handleCopyRescueLink(e, t.code, t.id)}
-                          className="px-3 py-2 rounded-xl bg-amber-50 hover:bg-amber-100 text-amber-900 font-bold text-xs border border-amber-200/80 transition-all active:scale-95 flex items-center gap-1.5 cursor-pointer shadow-2xs"
-                          title="Copy Emergency Auto-Submit / Rescue Link for stuck exams"
-                        >
-                          <i
-                            className={`ti ${
-                              copiedRescueLink === (t.id || t.code)
-                                ? "ti-check text-emerald-600 font-black"
-                                : "ti-lifebuoy text-amber-600"
-                            } text-xs`}
-                          ></i>
-                          <span>
-                            {copiedRescueLink === (t.id || t.code)
-                              ? "Rescue Copied!"
-                              : "Rescue Link"}
-                          </span>
-                        </button>
-
+                      {/* Right Side: Quick Action Button */}
+                      <div className="flex items-center justify-end border-t md:border-t-0 pt-2.5 md:pt-0 border-slate-100 shrink-0">
                         <motion.button
                           whileHover={{ scale: 1.03 }}
                           whileTap={{ scale: 0.95 }}
@@ -1187,7 +1183,7 @@ export default function ExaminerDashboard() {
                           }}
                           className="w-full sm:w-auto px-4 py-2 sm:px-5 sm:py-2.5 rounded-xl bg-slate-900 hover:bg-blue-600 text-white font-bold text-xs transition-all active:scale-95 flex items-center justify-center gap-2 cursor-pointer shadow-2xs group/btn"
                         >
-                          <span>Manage</span>
+                          <span>Manage Test</span>
                           <i className="ti ti-arrow-right text-xs group-hover/btn:translate-x-1 transition-transform"></i>
                         </motion.button>
                       </div>

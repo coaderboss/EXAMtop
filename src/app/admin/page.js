@@ -12,6 +12,13 @@ import {
   createUserWithEmailAndPassword,
   signOut,
 } from "firebase/auth";
+import {
+  beginSync,
+  endSync,
+  readRouteUiState,
+  writeRouteUiState,
+  useSilentRefreshHandler,
+} from "../../lib/silentCache";
 
 //  UTILITY: Safe Array Converter
 const safeArray = (data) => {
@@ -109,10 +116,11 @@ export default function GodMode() {
     }
   }, [activeTab, allTests]);
 
-  // 🟢 1. MODULAR FETCH: TESTS (Phase 4 Scalable Fetching)
-  const fetchTestsData = async () => {
-    if (allTests.length > 0 || isLoadingTests) return;
-    setIsLoadingTests(true);
+  // 🟢 1. MODULAR FETCH: TESTS (Phase 4 Scalable Fetching + Silent Revalidation)
+  const fetchTestsData = async ({ force = false } = {}) => {
+    if (!force && (allTests.length > 0 || isLoadingTests)) return;
+    if (allTests.length === 0) setIsLoadingTests(true);
+    beginSync("admin_tests");
     try {
       let tData = [];
 
@@ -132,7 +140,6 @@ export default function GodMode() {
       if (testsSnap.exists()) {
         const rawTests = testsSnap.val();
         Object.keys(rawTests).forEach((key) => {
-          // Avoid duplicates if already migrated
           if (!tData.find((t) => t.id === rawTests[key].id)) {
             tData.push({ ...rawTests[key], dbKey: key, isPhase3: false });
           }
@@ -143,15 +150,16 @@ export default function GodMode() {
       console.error("Tests Data Error:", e);
     } finally {
       setIsLoadingTests(false);
+      endSync("admin_tests", true);
     }
   };
 
-  // 🟢 2. MODULAR FETCH: USERS (Phase 4 Scalable Fetching)
-  const fetchUsersData = async () => {
-    if (allUsers.length > 0 || isLoadingUsers) return;
-    setIsLoadingUsers(true);
+  // 🟢 2. MODULAR FETCH: USERS (Phase 4 Scalable Fetching + Silent Revalidation)
+  const fetchUsersData = async ({ force = false } = {}) => {
+    if (!force && (allUsers.length > 0 || isLoadingUsers)) return;
+    if (allUsers.length === 0) setIsLoadingUsers(true);
+    beginSync("admin_users");
     try {
-      // 🛡️ SCALE-04 FIX: Fetch ONLY the 1000 most recent users
       const usersQuery = query(ref(database, "users"), limitToLast(1000));
       const usersSnap = await get(usersQuery);
       if (usersSnap.exists()) {
@@ -166,13 +174,15 @@ export default function GodMode() {
       console.error("Users Data Error:", e);
     } finally {
       setIsLoadingUsers(false);
+      endSync("admin_users", true);
     }
   };
 
-  // 🟢 3. MODULAR FETCH: LOGS (On-Demand only)
-  const fetchLogsData = async () => {
-    if (systemErrors.length > 0 || isLoadingLogs) return;
-    setIsLoadingLogs(true);
+  // 🟢 3. MODULAR FETCH: LOGS (On-Demand + Silent Revalidation)
+  const fetchLogsData = async ({ force = false } = {}) => {
+    if (!force && (systemErrors.length > 0 || isLoadingLogs)) return;
+    if (systemErrors.length === 0) setIsLoadingLogs(true);
+    beginSync("admin_logs");
     try {
       const errorsSnap = await get(ref(database, "system_errors"));
       let eData = [];
@@ -186,7 +196,6 @@ export default function GodMode() {
       setSystemErrors(eData);
     } catch (e) {
       console.error("Logs Data Error:", e);
-      // 🔥 NAYA: Graceful Degradation (App crash nahi hogi)
       setSystemErrors([]);
       setSysAlert({
         title: "Access Denied",
@@ -195,13 +204,15 @@ export default function GodMode() {
       });
     } finally {
       setIsLoadingLogs(false);
+      endSync("admin_logs", true);
     }
   };
 
-  // 🟢 4. MODULAR FETCH: MISC (Stats & Broadcast)
-  const fetchMiscData = async () => {
-    if (platformInstalls > 0 || isLoadingMisc) return;
-    setIsLoadingMisc(true);
+  // 🟢 4. MODULAR FETCH: MISC (Stats & Broadcast + Silent Revalidation)
+  const fetchMiscData = async ({ force = false } = {}) => {
+    if (!force && (platformInstalls > 0 || isLoadingMisc)) return;
+    if (platformInstalls === 0) setIsLoadingMisc(true);
+    beginSync("admin_misc");
     try {
       const statsSnap = await get(
         ref(database, "platform_stats/total_downloads"),
@@ -215,7 +226,40 @@ export default function GodMode() {
       if (broadSnap.exists()) setCurrentBroadcast(broadSnap.val());
     } catch (err) {}
     setIsLoadingMisc(false);
+    endSync("admin_misc", true);
   };
+
+  // Persist & Restore active Admin tab + filters across refresh
+  useEffect(() => {
+    Promise.resolve().then(() => {
+      const saved = readRouteUiState("admin_godmode");
+      if (saved) {
+        if (saved.activeTab) setActiveTab(saved.activeTab);
+        if (saved.vaultFilter) setVaultFilter(saved.vaultFilter);
+        if (typeof saved.vaultSearch === "string") setVaultSearch(saved.vaultSearch);
+        if (typeof saved.examinerSearch === "string") setExaminerSearch(saved.examinerSearch);
+      }
+    });
+  }, []);
+
+  useEffect(() => {
+    writeRouteUiState("admin_godmode", {
+      activeTab,
+      vaultFilter,
+      vaultSearch,
+      examinerSearch,
+    });
+  }, [activeTab, vaultFilter, vaultSearch, examinerSearch]);
+
+  useSilentRefreshHandler("admin_panel", async () => {
+    if (userRole !== "admin") return;
+    await Promise.allSettled([
+      fetchMiscData({ force: true }),
+      fetchTestsData({ force: true }),
+      fetchUsersData({ force: true }),
+      activeTab === "logs" ? fetchLogsData({ force: true }) : Promise.resolve(),
+    ]);
+  });
 
   // 🛡️ SMART ON-DEMAND FETCHING ROUTER
   useEffect(() => {

@@ -2,11 +2,12 @@
 import { NextResponse } from "next/server";
 import { adminDb } from "../../../lib/firebaseAdmin";
 import { verifyCaller } from "../../../lib/authGuard";
+import { normalizeSectionRulesMap } from "../../../lib/studioAlgorithms";
 export const dynamic = "force-dynamic";
 
 export async function POST(req) {
   try {
-    // 🛡️ SEC-01 FIX: Authenticate caller & prevent identity spoofing (supporting guest & recovery submissions)
+    // 🛡️ SEC-01 FIX: Authenticate caller & prevent identity spoofing
     const authHeader = req.headers.get("authorization");
     let callerUid = null;
     if (authHeader && authHeader.startsWith("Bearer ")) {
@@ -34,11 +35,20 @@ export async function POST(req) {
       timeTaken,
       timeSpentPerQuestion,
       cheatLogs,
-      isRecovery,
     } = body;
 
+    if (!student || (!student.name && !student.roll)) {
+      return NextResponse.json(
+        {
+          success: false,
+          message: "Bad Request: Student identity details missing.",
+        },
+        { status: 400 },
+      );
+    }
+
     // Enforce that callerUid matches student.uid if authenticated
-    if (callerUid && student?.uid && student.uid !== "anonymous" && student.uid !== callerUid) {
+    if (callerUid && student.uid && student.uid !== "anonymous" && student.uid !== callerUid) {
       return NextResponse.json(
         {
           success: false,
@@ -119,31 +129,14 @@ export async function POST(req) {
       );
     }
 
-    // 🔥 P0.2 SECURITY FIX: Server-Side Deadline Enforcement (Handling both Schemas)
-    const rawDeadline = activeTestMeta.closeDate || activeTestMeta.expiryDate;
-
-    if (rawDeadline && !isRecovery) {
-      const closeTime = new Date(rawDeadline).getTime();
-      // 5-minute grace period allowed for slow internet or network delays
-      if (!isNaN(closeTime) && Date.now() > closeTime + 5 * 60 * 1000) {
-        return NextResponse.json(
-          {
-            success: false,
-            message:
-              "Submission Rejected: Exam deadline has strictly passed. No further submissions accepted.",
-          },
-          { status: 403 },
-        );
-      }
-    }
-
     // 1.5. SECURITY BLOCK: Scalable O(1) Backend Duplicate Check
     let alreadySubmitted = false;
 
     const safeUserKey =
       student.uid && student.uid !== "anonymous"
         ? student.uid
-        : encodeURIComponent(
+        : callerUid ||
+          encodeURIComponent(
             (student.roll || student.name || "guest").trim().toLowerCase(),
           ).replace(/\./g, "_");
 
@@ -214,8 +207,10 @@ export async function POST(req) {
       skipped = 0;
     const neg = Math.abs(Number(activeTestMeta.negMarking || 0));
 
-    // 🛡️ SECTION RULES & OPTIONAL QUESTIONS ENFORCEMENT
-    const secRules = activeTestMeta.sectionRules || {};
+    // 🛡️ SECTION RULES & OPTIONAL QUESTIONS ENFORCEMENT (Normalized O(1) lookup)
+    const normalizedSecRules = normalizeSectionRulesMap(
+      activeTestMeta.sectionRules,
+    );
     const secAttemptCounts = {};
 
     const details = testQuestions.map((q, i) => {
@@ -232,11 +227,12 @@ export async function POST(req) {
         val === -1 ||
         (Array.isArray(val) && val.length === 0);
 
-      const qSec =
+      const qSecRaw =
         q.section ||
         (activeTestMeta.sections && activeTestMeta.sections[0]) ||
         "General";
-      const secLimit = Number(secRules[qSec] || 0);
+      const qSec = String(qSecRaw).trim().toLowerCase();
+      const secLimit = normalizedSecRules.get(qSec) || 0;
 
       let isExtraOptional = false;
       if (!isSkipped && secLimit > 0) {
@@ -310,16 +306,31 @@ export async function POST(req) {
         ) {
           status = "submitted";
           skipped++;
-        } else if (String(val) === String(q.correctInt)) {
-          correct++;
-          earned = q.marks;
-          score += q.marks;
-          status = "correct";
         } else {
-          wrong++;
-          earned = -neg;
-          score -= neg;
-          status = "wrong";
+          const studentNum = Number(val);
+          const masterNum = Number(q.correctInt);
+          const isNumeric =
+            !isNaN(studentNum) &&
+            !isNaN(masterNum) &&
+            val !== null &&
+            val !== "";
+
+          const isMatch = isNumeric
+            ? Math.abs(studentNum - masterNum) < 0.0001
+            : String(val).trim().toLowerCase() ===
+              String(q.correctInt).trim().toLowerCase();
+
+          if (isMatch) {
+            correct++;
+            earned = q.marks;
+            score += q.marks;
+            status = "correct";
+          } else {
+            wrong++;
+            earned = -neg;
+            score -= neg;
+            status = "wrong";
+          }
         }
       } else if (q.type === "subjective") {
         status = "submitted";
@@ -417,6 +428,7 @@ export async function POST(req) {
           studentKey: safeUserKey,
           isPublished: false,
           resultVis: activeTestMeta.resultVis || "instant",
+          scoreVis: activeTestMeta.scoreVis || "show",
           resultPublishTime:
             activeTestMeta.resultVis === "scheduled"
               ? activeTestMeta.resultPublishTime || null
@@ -470,6 +482,7 @@ export async function POST(req) {
           studentKey: safeUserKey,
           isPublished: false,
           resultVis: activeTestMeta.resultVis || "instant",
+          scoreVis: activeTestMeta.scoreVis || "show",
           resultPublishTime:
             activeTestMeta.resultVis === "scheduled"
               ? activeTestMeta.resultPublishTime || null

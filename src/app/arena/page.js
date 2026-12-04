@@ -1,9 +1,10 @@
 // src/app/arena/page.js
 "use client";
-import { useState, useEffect, memo } from "react";
+import { useState, useEffect, memo, useRef } from "react";
 import { useAuth } from "../../context/AuthContext";
 import { auth } from "../../lib/firebase";
 import Link from "next/link";
+import { readRouteUiState, writeRouteUiState } from "../../lib/silentCache";
 
 // 🛡️ MathJax Re-renderer with Strict Mobile Overflow-X Protection
 const StaticMath = memo(({ html, className }) => {
@@ -86,6 +87,31 @@ export default function PracticeArena() {
   const [gemSelected, setGemSelected] = useState(null);
   const [gemStatus, setGemStatus] = useState(null); // 'correct' | 'wrong'
   const [craftStep, setCraftStep] = useState(0);
+  const arenaUiHydratedRef = useRef(false);
+
+  // Restore & persist Arena tab + JEE/NEET subject/chapter selections across reload
+  useEffect(() => {
+    Promise.resolve().then(() => {
+      const saved = readRouteUiState("practice_arena");
+      if (saved) {
+        if (saved.activeTab) setActiveTab(saved.activeTab);
+        if (saved.gemExam) setGemExam(saved.gemExam);
+        if (saved.gemSubject) setGemSubject(saved.gemSubject);
+        if (typeof saved.gemChapter === "string") setGemChapter(saved.gemChapter);
+      }
+      arenaUiHydratedRef.current = true;
+    });
+  }, []);
+
+  useEffect(() => {
+    if (!arenaUiHydratedRef.current) return;
+    writeRouteUiState("practice_arena", {
+      activeTab,
+      gemExam,
+      gemSubject,
+      gemChapter,
+    });
+  }, [activeTab, gemExam, gemSubject, gemChapter]);
 
   // MathJax Auto-Renderer Concurrency Queue (Zero-Collision Chaining)
   useEffect(() => {

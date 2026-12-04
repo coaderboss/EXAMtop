@@ -1,28 +1,89 @@
 // src/app/create/page.js
 "use client";
-import { useState, useEffect, useMemo } from "react";
+
+import { useState, useEffect, useMemo, useRef } from "react";
 import { useAuth } from "../../context/AuthContext";
 import { useRouter } from "next/navigation";
 import { database, auth } from "../../lib/firebase";
-import { ref, set, get, update, runTransaction } from "firebase/database";
-import SmilesViewer from "../../components/SmilesViewer";
+import { ref, get } from "firebase/database";
 import { getIdToken } from "firebase/auth";
+import {
+  smartRepairJSON,
+  analyzeJsonError,
+  hasNakedLatex,
+  buildAssessmentExport,
+} from "../../lib/smartJsonRepair";
 import { sanitizeSvg } from "../../lib/sanitizeSvg";
+import {
+  ALLOWED_QUESTION_TYPES,
+  MAX_EXAM_DURATION,
+  MAX_JSON_FILE_BYTES,
+  MAX_NEGATIVE_MARKING,
+  MAX_QUESTIONS_PER_TEST,
+  MIN_EXAM_DURATION,
+  isFutureTimestamp,
+  validateQuestionFigure,
+  validateQuestionItem,
+} from "../../lib/securityValidators";
+import {
+  makeQuestionId,
+  isQuestionIncomplete,
+} from "../../components/create/createConstants";
+import {
+  saveCreatorDraft,
+  saveCreatorDraftSyncFallback,
+  loadCreatorDraft,
+  removeCreatorDraft,
+  saveOfflineTestSafe,
+} from "../../lib/draftStorage";
+import {
+  analyzePaperMarks,
+  computePaperSummary,
+  isStarterPaperUntouched,
+} from "../../lib/studioAlgorithms";
+import {
+  beginSync,
+  endSync,
+  getSwrCache,
+  setSwrCache,
+  broadcastCacheInvalidation,
+  readRouteUiState,
+  writeRouteUiState,
+  useSilentRefreshHandler,
+} from "../../lib/silentCache";
+import StudioHeader from "../../components/create/StudioHeader";
+import QuestionSidebar from "../../components/create/QuestionSidebar";
+import QuestionEditor from "../../components/create/QuestionEditor";
+import ExamSettings from "../../components/create/ExamSettings";
+import StudentPreview from "../../components/create/StudentPreview";
+import JsonStudioTab from "../../components/create/JsonStudioTab";
+import StudioModals from "../../components/create/StudioModals";
 
 export default function CreateTest() {
   const { currentUser, userRole, loading: authLoading } = useAuth();
   const router = useRouter();
 
-  // Basic Settings State
+  // Navigation & Studio View States
+  const [activeTab, setActiveTab] = useState("editor"); // "editor" | "settings" | "preview" | "json"
+  const [activeQIndex, setActiveQIndex] = useState(0);
+  const [isSidebarOpen, setIsSidebarOpen] = useState(false);
+
+  // Student Simulator Experience (Preview Mode)
+  const [simAnswers, setSimAnswers] = useState({});
+  const [simMarkedForReview, setSimMarkedForReview] = useState({});
+  const [simPaletteOpen, setSimPaletteOpen] = useState(true);
+
+  // Core Assessment Metadata
   const [title, setTitle] = useState("");
   const [subject, setSubject] = useState("");
-  const [sections, setSections] = useState(""); // Comma separated sections
+  const [sections, setSections] = useState("");
   const [duration, setDuration] = useState(60);
   const [totalMarks, setTotalMarks] = useState(300);
+  const [autoSyncMarks, setAutoSyncMarks] = useState(true);
   const [negMarking, setNegMarking] = useState(0);
   const [expiryDate, setExpiryDate] = useState("");
 
-  // Toggles & Access State
+  // Security, Rules & Experience
   const [access, setAccess] = useState("code");
   const [resultVis, setResultVis] = useState("instant");
   const [scoreVis, setScoreVis] = useState("show");
@@ -33,165 +94,414 @@ export default function CreateTest() {
   const [randomOrder, setRandomOrder] = useState(false);
   const [shuffleOpts, setShuffleOpts] = useState(false);
   const [antiCheat, setAntiCheat] = useState(true);
-  const [fullScreenMode, setFullScreenMode] = useState(false);
-
-  // Offline Mode State
-  const [isOffline, setIsOffline] = useState(false);
+  const [fullScreenMode, setFullScreenMode] = useState(true);
   const [sectionRules, setSectionRules] = useState({});
+  const [starterBannerDismissed, setStarterBannerDismissed] = useState(false);
 
-  const [mismatchModal, setMismatchModal] = useState(null); // For Marks Mismatch Custom Alert
-  const [sysAlert, setSysAlert] = useState(null); // { title, msg, type }
-  const [jsonModal, setJsonModal] = useState(null);
-  // Paste JSON Modal State
-  const [pasteModal, setPasteModal] = useState(false);
-  const [pasteText, setPasteText] = useState("");
-
-  // Premium Draft State (For Custom Modal)
-  const [pendingDraft, setPendingDraft] = useState(null);
-  const [successModal, setSuccessModal] = useState(null); // Custom popup state
-
-  //  Limit Exceeded Modal State
-  const [limitExceededModal, setLimitExceededModal] = useState(false);
-  const [isProcessingSave, setIsProcessingSave] = useState(false);
-
-  //Pre-fetch Quota State
+  // Offline Mode & Quota States
+  const [isOffline, setIsOffline] = useState(() => {
+    if (typeof window !== "undefined") {
+      return localStorage.getItem("isOfflineMode") === "true";
+    }
+    return false;
+  });
   const [userQuota, setUserQuota] = useState(3);
   const [isUnlimited, setIsUnlimited] = useState(false);
-  const [isFetchingQuota, setIsFetchingQuota] = useState(true);
+  const [isFetchingQuota, setIsFetchingQuota] = useState(false);
 
   // Questions State
   const [qList, setQList] = useState([]);
+  const [pendingDraft, setPendingDraft] = useState(null);
 
+  // Navigator Filtering & Layout View
+  const [navSearchQuery, setNavSearchQuery] = useState("");
+  const [navFilter, setNavFilter] = useState("all");
+  const [navViewMode, setNavViewMode] = useState("list");
+
+  // JSON Hub & Smart Studio State
+  const [jsonHubOpen, setJsonHubOpen] = useState(false);
+  const [jsonEditorText, setJsonEditorText] = useState("");
+  const [jsonDirty, setJsonDirty] = useState(false);
+  const [jsonImportMode, setJsonImportMode] = useState("replace"); // "replace" | "append"
+  const [smartJsonErrors, setSmartJsonErrors] = useState([]);
+  const [detailedJsonDiagnostics, setDetailedJsonDiagnostics] = useState(null);
+  const [smartJsonSuccessMsg, setSmartJsonSuccessMsg] = useState("");
+  const [jsonMobileView, setJsonMobileView] = useState("editor");
+
+  // In-Page Detailed Guide Modal State
+  const [createGuideModalOpen, setCreateGuideModalOpen] = useState(false);
+  const [guideActiveTab, setGuideActiveTab] = useState("json");
+
+  // Modals & Pre-Flight Settings Audit
+  const [hasReviewedSettings, setHasReviewedSettings] = useState(false);
+  const [preFlightModalOpen, setPreFlightModalOpen] = useState(false);
+  const [mismatchModal, setMismatchModal] = useState(null);
+  const [sysAlert, setSysAlert] = useState(null);
+  const [successModal, setSuccessModal] = useState(null);
+  const [limitExceededModal, setLimitExceededModal] = useState(false);
+  const [isProcessingSave, setIsProcessingSave] = useState(false);
   const [toastMsg, setToastMsg] = useState("");
+  const [draftSyncState, setDraftSyncState] = useState("idle"); // "idle" | "saving" | "saved"
 
-  // 🧮 DSA Section Parsing & Algorithmic Marks Calculation (O(N) with Section Optional Rules)
+  const qTextareaRef = useRef(null);
+  const mathContainerRef = useRef(null);
+  const toastTimerRef = useRef(null);
+  const jsonSuccessTimerRef = useRef(null);
+  const symbolFocusTimerRef = useRef(null);
+  const autoSaveTimerRef = useRef(null);
+  const cursorSaveTimerRef = useRef(null);
+  const latestDraftRef = useRef(null);
+  const latestCursorRef = useRef(null);
+  const draftHydratedRef = useRef(false);
+
+  useEffect(() => {
+    return () => {
+      clearTimeout(toastTimerRef.current);
+      clearTimeout(jsonSuccessTimerRef.current);
+      clearTimeout(symbolFocusTimerRef.current);
+      clearTimeout(autoSaveTimerRef.current);
+      clearTimeout(cursorSaveTimerRef.current);
+    };
+  }, []);
+
   const parsedSectionsArray = useMemo(() => {
     return sections
       .split(",")
       .map((s) => s.trim())
-      .filter((s) => s);
+      .filter(Boolean);
   }, [sections]);
 
-  const calculatedExpectedMarks = useMemo(() => {
-    const hasSectionRules =
-      sectionRules &&
-      Object.keys(sectionRules).some((sec) => Number(sectionRules[sec]) > 0);
+  const addDefaultQuestion = () => {
+    setQList([
+      {
+        id: makeQuestionId(),
+        type: "mcq",
+        text: "Sample Question Text",
+        figureType: "none",
+        figureData: "",
+        marks: 4,
+        options: ["Option A", "Option B", "Option C", "Option D"],
+        correct: [0],
+        correctInt: null,
+        explanation: "",
+        section: "",
+      },
+    ]);
+    setActiveQIndex(0);
+  };
 
-    if (hasSectionRules && parsedSectionsArray.length > 0) {
-      const sectionBuckets = {};
-      const fallbackSec = parsedSectionsArray[0];
+  const addQ = (type = "mcq", insertAfterIdx = null) => {
+    const newQ = {
+      id: makeQuestionId(),
+      type,
+      text: "",
+      figureType: "none",
+      figureData: "",
+      marks: 4,
+      options:
+        type === "integer" || type === "subjective" ? [] : ["", "", "", ""],
+      correct: [],
+      correctInt: null,
+      explanation: "",
+      section: parsedSectionsArray[0] || "",
+    };
 
-      for (let i = 0; i < qList.length; i++) {
-        const q = qList[i];
-        const sec =
-          q.section && parsedSectionsArray.includes(q.section)
-            ? q.section
-            : fallbackSec;
-        if (!sectionBuckets[sec]) sectionBuckets[sec] = [];
-        sectionBuckets[sec].push(Number(q.marks || 0));
+    const nextList = [...qList];
+    const targetIdx =
+      insertAfterIdx !== null ? insertAfterIdx + 1 : nextList.length;
+    nextList.splice(targetIdx, 0, newQ);
+    setQList(nextList);
+    setActiveQIndex(targetIdx);
+    if (activeTab !== "editor") setActiveTab("editor");
+  };
+
+  const marksAnalysis = useMemo(
+    () => analyzePaperMarks(qList, parsedSectionsArray, sectionRules),
+    [qList, parsedSectionsArray, sectionRules],
+  );
+  const calculatedExpectedMarks = marksAnalysis.expectedMarks;
+
+  // O(1) completeness lookup shared across displayedQuestions, sidebar list & sidebar grid
+  const incompleteIdSet = useMemo(() => {
+    const set = new Set();
+    for (let i = 0; i < qList.length; i++) {
+      if (isQuestionIncomplete(qList[i])) {
+        set.add(qList[i].id);
       }
+    }
+    return set;
+  }, [qList]);
 
-      let sum = 0;
-      for (const sec of Object.keys(sectionBuckets)) {
-        const marks = sectionBuckets[sec];
-        const attemptLimit = Number(sectionRules[sec]);
-        if (attemptLimit > 0 && attemptLimit < marks.length) {
-          // Sort descending so highest scoring questions count towards max obtainable marks
-          marks.sort((a, b) => b - a);
-          sum += marks.slice(0, attemptLimit).reduce((s, m) => s + m, 0);
-        } else {
-          sum += marks.reduce((s, m) => s + m, 0);
+  const paperSummary = useMemo(
+    () => computePaperSummary(qList, incompleteIdSet),
+    [qList, incompleteIdSet],
+  );
+
+  const showStarterJsonBanner = useMemo(
+    () => !starterBannerDismissed && isStarterPaperUntouched(qList),
+    [starterBannerDismissed, qList],
+  );
+
+  const displayedQuestions = useMemo(() => {
+    const query = navSearchQuery.trim().toLowerCase();
+    return qList
+      .map((q, originalIdx) => ({ q, originalIdx }))
+      .filter(({ q, originalIdx }) => {
+        if (query) {
+          const qText = (q.text || "").toLowerCase();
+          const numMatch = String(originalIdx + 1).includes(query);
+          if (!qText.includes(query) && !numMatch) return false;
+        }
+        if (navFilter === "all") return true;
+        if (navFilter === "incomplete") return incompleteIdSet.has(q.id);
+        return q.type === navFilter;
+      });
+  }, [qList, navSearchQuery, navFilter, incompleteIdSet]);
+
+  const showToast = (msg) => {
+    setToastMsg(msg);
+    clearTimeout(toastTimerRef.current);
+    toastTimerRef.current = setTimeout(() => setToastMsg(""), 3000);
+  };
+
+  const triggerJsonSuccess = (msg) => {
+    setSmartJsonSuccessMsg(msg);
+    clearTimeout(jsonSuccessTimerRef.current);
+    jsonSuccessTimerRef.current = setTimeout(
+      () => setSmartJsonSuccessMsg(""),
+      3500,
+    );
+  };
+
+  const toggleOffline = () => {
+    const next = !isOffline;
+    setIsOffline(next);
+    localStorage.setItem("isOfflineMode", String(next));
+  };
+
+  const openGuideModal = (tab = "json") => {
+    setGuideActiveTab(tab);
+    setCreateGuideModalOpen(true);
+  };
+
+  const syncJsonFromEditor = () => {
+    const exportObj = buildAssessmentExport({
+      title,
+      subject,
+      duration,
+      totalMarks,
+      calculatedExpectedMarks,
+      parsedSectionsArray,
+      qList,
+    });
+    setJsonEditorText(JSON.stringify(exportObj, null, 2));
+    setJsonDirty(false);
+    setJsonImportMode("replace");
+    setSmartJsonErrors([]);
+    setDetailedJsonDiagnostics(null);
+  };
+
+  const openJsonStudio = () => {
+    setActiveTab("json");
+    if (!jsonDirty || !jsonEditorText.trim()) {
+      syncJsonFromEditor();
+    }
+  };
+
+  const applyDraftToStudio = (draft, cursor = null) => {
+    if (!draft) return;
+    setTitle(draft.title || "");
+    setSubject(draft.subject || "");
+    setSections(draft.sections || "");
+    setDuration(draft.duration || 60);
+    setTotalMarks(draft.totalMarks || 300);
+    setNegMarking(draft.negMarking || 0);
+    setExpiryDate(draft.expiryDate || "");
+    setAccess(draft.access || "code");
+    setResultVis(draft.resultVis || "instant");
+    setScoreVis(draft.scoreVis || "show");
+    setResultPublishTime(draft.resultPublishTime || "");
+
+    if (draft.toggles) {
+      setAllowChange(draft.toggles.change ?? true);
+      setShowPalette(draft.toggles.palette ?? true);
+      setAllowNav(draft.toggles.nav ?? true);
+      setRandomOrder(draft.toggles.rand || false);
+      setShuffleOpts(draft.toggles.shuffle || false);
+      setAntiCheat(draft.toggles.anticheat ?? true);
+      setFullScreenMode(draft.toggles.fullscreen ?? true);
+    }
+
+    const restoredList = Array.isArray(draft.qList) ? draft.qList : [];
+    if (restoredList.length > 0) {
+      setQList(restoredList);
+      const boundedIdx =
+        cursor && Number.isInteger(cursor.activeQIndex)
+          ? Math.min(restoredList.length - 1, Math.max(0, cursor.activeQIndex))
+          : 0;
+      setActiveQIndex(boundedIdx);
+    } else {
+      addDefaultQuestion();
+    }
+    setSectionRules(draft.sectionRules || {});
+
+    if (cursor) {
+      if (
+        cursor.activeTab &&
+        ["editor", "settings", "preview", "json"].includes(cursor.activeTab)
+      ) {
+        setActiveTab(cursor.activeTab);
+      }
+      if (cursor.navViewMode === "list" || cursor.navViewMode === "grid") {
+        setNavViewMode(cursor.navViewMode);
+      }
+      if (typeof cursor.navFilter === "string") setNavFilter(cursor.navFilter);
+      if (cursor.jsonMobileView === "editor" || cursor.jsonMobileView === "preview") {
+        setJsonMobileView(cursor.jsonMobileView);
+      }
+      if (typeof cursor.hasReviewedSettings === "boolean") {
+        setHasReviewedSettings(cursor.hasReviewedSettings);
+      }
+      if (typeof cursor.autoSyncMarks === "boolean") {
+        setAutoSyncMarks(cursor.autoSyncMarks);
+      }
+      if (cursor.jsonDirty && typeof cursor.jsonEditorText === "string") {
+        setJsonEditorText(cursor.jsonEditorText);
+        setJsonDirty(true);
+        if (cursor.jsonImportMode === "append" || cursor.jsonImportMode === "replace") {
+          setJsonImportMode(cursor.jsonImportMode);
         }
       }
-      return sum;
+      if (typeof window !== "undefined" && Number.isFinite(cursor.scrollY) && cursor.scrollY > 0) {
+        requestAnimationFrame(() => {
+          window.scrollTo({ top: cursor.scrollY, behavior: "instant" });
+        });
+      }
     }
-    return qList.reduce((sum, q) => sum + Number(q.marks || 0), 0);
-  }, [qList, parsedSectionsArray, sectionRules]);
+  };
 
-  //  DRAFT CHECK ON MOUNT
+  // Seamless Draft + Cursor Recovery on Mount (Silent auto-resume on same-tab reload, prompt only across sessions)
   useEffect(() => {
-    const offlineStatus = localStorage.getItem("isOfflineMode") === "true";
-    setIsOffline(offlineStatus);
-
+    let isCancelled = false;
+    const offlineStatus =
+      typeof window !== "undefined" &&
+      localStorage.getItem("isOfflineMode") === "true";
     const userIdent = currentUser
       ? currentUser.uid
       : offlineStatus
         ? "offline_user"
         : "guest";
-    const draftStr = localStorage.getItem("exam_draft_creator_" + userIdent);
 
-    if (draftStr) {
-      try {
-        const draft = JSON.parse(draftStr);
-        if ((draft.qList && draft.qList.length > 0) || draft.title) {
-          setPendingDraft(draft); // Trigger Custom Modal
+    const sessionMarker =
+      typeof window !== "undefined"
+        ? window.sessionStorage.getItem("examitop_studio_active_session")
+        : null;
+    const cursor = readRouteUiState(`create_studio::${userIdent}`);
+
+    loadCreatorDraft(userIdent).then((draft) => {
+      if (isCancelled) return;
+      draftHydratedRef.current = true;
+
+      if (draft && ((draft.qList && draft.qList.length > 0) || draft.title)) {
+        if (sessionMarker === userIdent) {
+          // Same-tab refresh (F5): restore paper + exact tab/Q-index/scroll silently
+          applyDraftToStudio(draft, cursor);
+          setDraftSyncState("saved");
         } else {
-          addDefaultQuestion();
+          setPendingDraft(draft);
         }
-      } catch (e) {
-        console.error("Draft parse error", e);
+      } else {
         addDefaultQuestion();
+        if (cursor && sessionMarker === userIdent && cursor.activeTab) {
+          applyDraftToStudio(
+            {
+              qList: [],
+              toggles: {},
+            },
+            cursor,
+          );
+        }
       }
-    } else {
-      addDefaultQuestion();
-    }
-  }, [currentUser]);
+    });
 
-  //  MATHJAX AUTO-RENDERER
+    return () => {
+      isCancelled = true;
+    };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [currentUser?.uid]);
+
+  // MathJax typeset (200ms debounced & scoped strictly to main studio container)
   useEffect(() => {
-    if (
-      typeof window !== "undefined" &&
-      window.MathJax &&
-      window.MathJax.typesetPromise
-    ) {
-      window.MathJax.typesetClear();
-      window.MathJax.typesetPromise().catch((err) =>
-        console.log("MathJax Error:", err),
-      );
-    }
-  }, [qList]);
+    const container = mathContainerRef.current;
+    if (!container) return;
+    const timer = setTimeout(() => {
+      if (
+        typeof window !== "undefined" &&
+        window.MathJax &&
+        window.MathJax.typesetPromise
+      ) {
+        window.MathJax.typesetClear([container]);
+        window.MathJax.typesetPromise([container]).catch(() => {});
+      }
+    }, 200);
+    return () => clearTimeout(timer);
+  }, [qList, activeQIndex, activeTab, jsonEditorText, jsonMobileView]);
 
-  //  AUTO-SAVE DRAFT (Every 5 Secs)
+  // Ref-backed Debounced Auto-Save (1500ms idle) without interval teardown churn
   useEffect(() => {
-    const interval = setInterval(() => {
-      if (title.trim() === "" && qList.length === 0) return;
+    if (pendingDraft || (!title.trim() && qList.length === 0)) {
+      latestDraftRef.current = null;
+      return;
+    }
 
-      const userIdent = currentUser
-        ? currentUser.uid
-        : isOffline
-          ? "offline_user"
-          : "guest";
-      const draft = {
-        title,
-        subject,
-        sections,
-        duration,
-        totalMarks,
-        negMarking,
-        expiryDate,
-        access,
-        resultVis,
-        scoreVis,
-        resultPublishTime,
-        toggles: {
-          change: allowChange,
-          palette: showPalette,
-          nav: allowNav,
-          rand: randomOrder,
-          shuffle: shuffleOpts,
-          anticheat: antiCheat,
-          fullscreen: fullScreenMode,
-        },
-        qList,
-        sectionRules, //   NAYA: Draft me rules bhi save honge
-      };
-      localStorage.setItem(
-        "exam_draft_creator_" + userIdent,
-        JSON.stringify(draft),
-      );
-    }, 5000);
-    return () => clearInterval(interval);
+    const userIdent = currentUser
+      ? currentUser.uid
+      : isOffline
+        ? "offline_user"
+        : "guest";
+    const draft = {
+      title,
+      subject,
+      sections,
+      duration,
+      totalMarks,
+      negMarking,
+      expiryDate,
+      access,
+      resultVis,
+      scoreVis,
+      resultPublishTime,
+      toggles: {
+        change: allowChange,
+        palette: showPalette,
+        nav: allowNav,
+        rand: randomOrder,
+        shuffle: shuffleOpts,
+        anticheat: antiCheat,
+        fullscreen: fullScreenMode,
+      },
+      qList,
+      sectionRules,
+    };
+
+    latestDraftRef.current = { userIdent, draft };
+    if (draftHydratedRef.current && typeof window !== "undefined") {
+      try {
+        window.sessionStorage.setItem("examitop_studio_active_session", userIdent);
+      } catch {
+        // Ignore sessionStorage restrictions
+      }
+    }
+
+    clearTimeout(autoSaveTimerRef.current);
+    autoSaveTimerRef.current = setTimeout(() => {
+      setDraftSyncState("saving");
+      Promise.resolve(saveCreatorDraft(userIdent, draft)).finally(() => {
+        setDraftSyncState("saved");
+      });
+    }, 1200);
   }, [
+    pendingDraft,
     title,
     subject,
     sections,
@@ -216,74 +526,162 @@ export default function CreateTest() {
     isOffline,
   ]);
 
-  // QUICK QUOTA CHECK ON MOUNT (UPGRADED FOR DUAL BUCKETS)
+  // Persist lightweight studio cursor (tab, active Q, filters, JSON scratch, scrollY) across F5 reloads
   useEffect(() => {
-    if (currentUser && !isOffline) {
-      const userRef = ref(database, `users/${currentUser.uid}`);
-      get(userRef)
-        .then((snap) => {
-          if (snap.exists()) {
-            const data = snap.val();
-            // Legacy data support rakha hai agar koi purana user ho
-            const free =
-              data.free_tokens !== undefined
-                ? data.free_tokens
-                : data.available_quota !== undefined
-                  ? data.available_quota
-                  : 3;
-            const premium = data.premium_tokens || 0;
+    if (!draftHydratedRef.current || pendingDraft) return;
+    const userIdent = currentUser
+      ? currentUser.uid
+      : isOffline
+        ? "offline_user"
+        : "guest";
 
-            setUserQuota(free + premium); // Total quota
-            setIsUnlimited(data.is_unlimited || data.plan === "unlimited");
-          }
-          setIsFetchingQuota(false);
-        })
-        .catch(() => setIsFetchingQuota(false));
-    } else {
+    const cursorPayload = {
+      activeTab,
+      activeQIndex,
+      navViewMode,
+      navFilter,
+      jsonMobileView,
+      hasReviewedSettings,
+      autoSyncMarks,
+      jsonDirty,
+      jsonImportMode,
+      jsonEditorText:
+        jsonDirty && jsonEditorText.length <= 65536 ? jsonEditorText : "",
+      scrollY: typeof window !== "undefined" ? window.scrollY : 0,
+    };
+    latestCursorRef.current = { userIdent, cursorPayload };
+    clearTimeout(cursorSaveTimerRef.current);
+    cursorSaveTimerRef.current = setTimeout(() => {
+      writeRouteUiState(`create_studio::${userIdent}`, cursorPayload);
+    }, 180);
+  }, [
+    pendingDraft,
+    currentUser,
+    isOffline,
+    activeTab,
+    activeQIndex,
+    navViewMode,
+    navFilter,
+    jsonMobileView,
+    hasReviewedSettings,
+    autoSyncMarks,
+    jsonDirty,
+    jsonImportMode,
+    jsonEditorText,
+  ]);
+
+  // Flush pending draft & scroll position synchronously on tab hide or reload/unload
+  useEffect(() => {
+    const flushPendingDraft = () => {
+      const snap = latestDraftRef.current;
+      if (snap) {
+        clearTimeout(autoSaveTimerRef.current);
+        saveCreatorDraftSyncFallback(snap.userIdent, snap.draft);
+      }
+      const cSnap = latestCursorRef.current;
+      if (cSnap && typeof window !== "undefined") {
+        clearTimeout(cursorSaveTimerRef.current);
+        writeRouteUiState(`create_studio::${cSnap.userIdent}`, {
+          ...cSnap.cursorPayload,
+          scrollY: window.scrollY,
+        });
+      }
+    };
+    const handleVisibility = () => {
+      if (document.visibilityState === "hidden") flushPendingDraft();
+    };
+    window.addEventListener("pagehide", flushPendingDraft);
+    document.addEventListener("visibilitychange", handleVisibility);
+    return () => {
+      window.removeEventListener("pagehide", flushPendingDraft);
+      document.removeEventListener("visibilitychange", handleVisibility);
+    };
+  }, []);
+
+  // Quota check with SWR instant hydration + silent refresh support
+  const fetchLiveQuota = async (uid, { silent = true } = {}) => {
+    if (!uid || isOffline) return;
+    beginSync("create_quota");
+    if (!silent) setIsFetchingQuota(true);
+    try {
+      const snap = await get(ref(database, `users/${uid}`));
+      if (snap.exists()) {
+        const data = snap.val();
+        const free =
+          data.free_tokens !== undefined
+            ? data.free_tokens
+            : data.available_quota !== undefined
+              ? data.available_quota
+              : 3;
+        const premium = data.premium_tokens || 0;
+        const quotaVal = free + premium;
+        const unlimitedVal = Boolean(
+          data.is_unlimited || data.plan === "unlimited",
+        );
+        setUserQuota(quotaVal);
+        setIsUnlimited(unlimitedVal);
+        setSwrCache(uid, "create_quota", {
+          quota: quotaVal,
+          isUnlimited: unlimitedVal,
+        });
+      }
+    } catch {
+      // Preserve last valid quota state if offline
+    } finally {
       setIsFetchingQuota(false);
+      endSync("create_quota", true);
     }
-  }, [currentUser, isOffline]);
-
-  // --- Handlers for Offline Mode ---
-  const toggleOfflineMode = () => {
-    const newVal = !isOffline;
-    setIsOffline(newVal);
-    localStorage.setItem("isOfflineMode", newVal.toString());
   };
 
-  // --- Handlers for Draft Custom Modal ---
-  const handleRestoreDraft = () => {
-    const draft = pendingDraft;
-    setTitle(draft.title || "");
-    setSubject(draft.subject || "");
-    setSections(draft.sections || "");
-    setDuration(draft.duration || 60);
-    setTotalMarks(draft.totalMarks || 300);
-    setNegMarking(draft.negMarking || 0);
-    setExpiryDate(draft.expiryDate || "");
-    setAccess(draft.access || "code");
-    setResultVis(draft.resultVis || "instant");
-    setScoreVis(draft.scoreVis || "show");
-    setResultPublishTime(draft.resultPublishTime || "");
+  useEffect(() => {
+    if (!currentUser || isOffline) return;
+    let isMounted = true;
+    const uid = currentUser.uid;
+    Promise.resolve().then(() => {
+      if (!isMounted) return;
+      const cached = getSwrCache(uid, "create_quota");
+      if (cached) {
+        setUserQuota(cached.quota);
+        setIsUnlimited(Boolean(cached.isUnlimited));
+        fetchLiveQuota(uid, { silent: true });
+      } else if (currentUser.available_quota !== undefined) {
+        setUserQuota(currentUser.available_quota);
+        setIsUnlimited(Boolean(currentUser.is_unlimited));
+        fetchLiveQuota(uid, { silent: true });
+      } else {
+        fetchLiveQuota(uid, { silent: false });
+      }
+    });
+    return () => {
+      isMounted = false;
+    };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [currentUser?.uid, isOffline]);
 
-    if (draft.toggles) {
-      setAllowChange(
-        draft.toggles.change !== undefined ? draft.toggles.change : true,
-      );
-      setShowPalette(
-        draft.toggles.palette !== undefined ? draft.toggles.palette : true,
-      );
-      setAllowNav(draft.toggles.nav !== undefined ? draft.toggles.nav : true);
-      setRandomOrder(draft.toggles.rand || false);
-      setShuffleOpts(draft.toggles.shuffle || false);
-      setAntiCheat(
-        draft.toggles.anticheat !== undefined ? draft.toggles.anticheat : true,
-      );
-      setFullScreenMode(draft.toggles.fullscreen || false);
+  useSilentRefreshHandler("create_studio_quota", async () => {
+    if (currentUser?.uid && !isOffline) {
+      await fetchLiveQuota(currentUser.uid, { silent: true });
     }
-    setQList(draft.qList || []);
-    setSectionRules(draft.sectionRules || {}); //   NAYA: Rules restore honge
+  });
+
+  const handleRestoreDraft = () => {
+    if (!pendingDraft) return;
+    const userIdent = currentUser
+      ? currentUser.uid
+      : isOffline
+        ? "offline_user"
+        : "guest";
+    if (typeof window !== "undefined") {
+      try {
+        window.sessionStorage.setItem("examitop_studio_active_session", userIdent);
+      } catch {
+        // Ignore
+      }
+    }
+    applyDraftToStudio(pendingDraft);
     setPendingDraft(null);
+    setDraftSyncState("saved");
+    showToast("✅ Draft restored successfully!");
   };
 
   const handleDiscardDraft = () => {
@@ -292,341 +690,293 @@ export default function CreateTest() {
       : isOffline
         ? "offline_user"
         : "guest";
-    localStorage.removeItem("exam_draft_creator_" + userIdent);
+    removeCreatorDraft(userIdent);
+    if (typeof window !== "undefined") {
+      try {
+        window.sessionStorage.removeItem("examitop_studio_active_session");
+        writeRouteUiState(`create_studio::${userIdent}`, null);
+      } catch {
+        // Ignore
+      }
+    }
     addDefaultQuestion();
     setPendingDraft(null);
+    setDraftSyncState("idle");
+    showToast("Draft discarded");
   };
 
-  const addDefaultQuestion = () => {
-    setQList([
-      {
-        id: Date.now(),
-        type: "mcq",
-        text: "New Question",
-        figureType: "none",
-        figureData: "",
-        marks: 4,
-        options: ["Opt A", "Opt B", "Opt C", "Opt D"],
-        correct: [0],
-        correctInt: null,
-        explanation: "",
-        section: "",
-      },
-    ]);
+  const duplicateQ = (idx) => {
+    const original = qList[idx];
+    if (!original) return;
+    const cloned =
+      typeof structuredClone === "function"
+        ? structuredClone(original)
+        : JSON.parse(JSON.stringify(original));
+    cloned.id = makeQuestionId();
+    const nextList = [...qList];
+    nextList.splice(idx + 1, 0, cloned);
+    setQList(nextList);
+    setActiveQIndex(idx + 1);
+    showToast(`Question ${idx + 1} duplicated`);
   };
 
-  const addQ = (insertAfterIdx = null, type = "mcq") => {
-    const newQ = {
-      id: Date.now() + Math.random(),
-      type,
-      text: "",
-      figureType: "none",
-      figureData: "",
-      marks: 4,
-      options: ["", "", "", ""],
-      correct: [],
-      correctInt: null,
-      explanation: "",
-      section: "",
-    };
-    let newList = [...qList];
-    if (insertAfterIdx !== null) newList.splice(insertAfterIdx + 1, 0, newQ);
-    else newList.push(newQ);
-    setQList(newList);
+  const moveQ = (idx, direction) => {
+    const targetIdx = idx + direction;
+    if (targetIdx < 0 || targetIdx >= qList.length) return;
+    const nextList = [...qList];
+    const [moved] = nextList.splice(idx, 1);
+    nextList.splice(targetIdx, 0, moved);
+    setQList(nextList);
+    setActiveQIndex(targetIdx);
   };
 
   const rmQ = (idx) => {
-    let newList = [...qList];
-    newList.splice(idx, 1);
-    setQList(newList);
+    if (qList.length <= 1) {
+      setSysAlert({
+        title: "Cannot Delete",
+        msg: "The examination must contain at least one question.",
+        type: "warning",
+      });
+      return;
+    }
+    const nextList = qList.filter((_, i) => i !== idx);
+    setQList(nextList);
+    setActiveQIndex((prevIdx) => {
+      if (idx < prevIdx) return Math.max(0, prevIdx - 1);
+      if (idx === prevIdx) return Math.min(idx, nextList.length - 1);
+      return prevIdx;
+    });
+    showToast(`Question ${idx + 1} deleted`);
   };
 
   const updateQ = (idx, field, value) => {
-    let newList = [...qList];
-    newList[idx][field] = value;
-    setQList(newList);
+    setQList((prev) => {
+      const next = [...prev];
+      if (next[idx]) {
+        next[idx] = { ...next[idx], [field]: value };
+      }
+      return next;
+    });
   };
 
-  const updateOption = (qIdx, optIdx, value) => {
-    let newList = [...qList];
-    newList[qIdx].options[optIdx] = value;
-    setQList(newList);
+  const changeQuestionType = (idx, newType) => {
+    setQList((prev) => {
+      const next = [...prev];
+      const cur = next[idx];
+      if (!cur) return prev;
+      const isChoiceType = newType === "mcq" || newType === "msq";
+      const nextOptions = isChoiceType
+        ? Array.isArray(cur.options) && cur.options.length >= 2
+          ? cur.options
+          : ["", "", "", ""]
+        : [];
+      const nextCorrect =
+        newType === "mcq"
+          ? Array.isArray(cur.correct) && cur.correct.length > 0
+            ? [cur.correct[0]]
+            : []
+          : newType === "msq"
+            ? Array.isArray(cur.correct)
+              ? cur.correct
+              : []
+            : [];
+      next[idx] = {
+        ...cur,
+        type: newType,
+        options: nextOptions,
+        correct: nextCorrect,
+        correctInt: newType === "integer" ? cur.correctInt : null,
+      };
+      return next;
+    });
   };
 
-  const addOpt = (qIdx) => {
-    let newList = [...qList];
-    newList[qIdx].options.push("");
-    setQList(newList);
+  const updateOption = (qIdx, optIdx, val) => {
+    setQList((prev) => {
+      const next = [...prev];
+      if (next[qIdx]) {
+        const nextOpts = [...next[qIdx].options];
+        nextOpts[optIdx] = val;
+        next[qIdx] = { ...next[qIdx], options: nextOpts };
+      }
+      return next;
+    });
+  };
+
+  const addOption = (qIdx) => {
+    setQList((prev) => {
+      const next = [...prev];
+      if (next[qIdx] && next[qIdx].options.length < 6) {
+        next[qIdx] = {
+          ...next[qIdx],
+          options: [...next[qIdx].options, ""],
+        };
+      }
+      return next;
+    });
+  };
+
+  const removeOption = (qIdx, optIdx) => {
+    setQList((prev) => {
+      const next = [...prev];
+      const q = next[qIdx];
+      if (!q || q.options.length <= 2) return prev;
+
+      const nextOpts = q.options.filter((_, i) => i !== optIdx);
+      const nextCorrect = q.correct
+        .filter((c) => c !== optIdx)
+        .map((c) => (c > optIdx ? c - 1 : c));
+
+      next[qIdx] = { ...q, options: nextOpts, correct: nextCorrect };
+      return next;
+    });
   };
 
   const setCorrectMCQ = (qIdx, optIdx) => {
-    let newList = [...qList];
-    newList[qIdx].correct = [optIdx];
-    setQList(newList);
+    updateQ(qIdx, "correct", [optIdx]);
   };
 
-  const toggleCorrectMSQ = (qIdx, optIdx, isChecked) => {
-    let newList = [...qList];
-    if (isChecked) newList[qIdx].correct.push(optIdx);
-    else
-      newList[qIdx].correct = newList[qIdx].correct.filter((x) => x !== optIdx);
-    setQList(newList);
+  const toggleCorrectMSQ = (qIdx, optIdx) => {
+    const cur = qList[qIdx]?.correct || [];
+    const next = cur.includes(optIdx)
+      ? cur.filter((x) => x !== optIdx)
+      : [...cur, optIdx];
+    updateQ(qIdx, "correct", next);
   };
 
-  //   1. UNIVERSAL JSON TEMPLATE (With SVG, TikZ, SMILES)
-  const downloadTemplate = () => {
-    const universalTemplate = {
-      title: "Sample Smart Test",
-      subject: "Physics & Chemistry",
-      duration: 180,
-      totalMarks: 16,
-      sections: ["Section A", "Section B"],
-      sectionRules: { "Section B": 5 }, // Meaning: Attempt any 5 in Section B
-      questions: [
-        {
-          _comment: "TYPE 1: MCQ with RAW SVG (AI Generated Circuit)",
-          type: "mcq",
-          section: "Section A",
-          marks: 4,
-          text: "Find the equivalent resistance between A and B.",
-          figureType: "svg",
-          figureData:
-            "<svg viewBox='0 0 200 100' width='100%' height='150' xmlns='http://www.w3.org/2000/svg'><path d='M20 50 L50 50 L55 40 L65 60 L75 40 L85 60 L90 50 L120 50' stroke='black' stroke-width='2' fill='none'/><text x='10' y='55' font-family='Arial'>A</text><text x='130' y='55' font-family='Arial'>B</text><text x='65' y='30' font-family='Arial'>5 Ω</text></svg>",
-          options: ["2 Ω", "5 Ω", "10 Ω", "15 Ω"],
-          correct: [1],
-          correctInt: null,
-        },
-        {
-          _comment: "TYPE 2: Integer Type with Math/TikZ",
-          type: "integer",
-          section: "Section B",
-          marks: 4,
-          text: "If a particle moves with velocity $v = 3t^2$, find displacement at $t=2$.",
-          figureType: "tikz",
-          figureData:
-            "\\begin{tikzpicture}\\draw[->] (0,0) -- (4,0) node[right] {$t$}; \\draw[->] (0,0) -- (0,3) node[above] {$v$}; \\draw[thick, blue] (0,0) parabola (3,2.5);\\end{tikzpicture}",
-          options: [],
-          correct: [],
-          correctInt: 8,
-        },
-        {
-          _comment: "TYPE 3: Multiple Correct (MSQ) without figure",
-          type: "msq",
-          section: "Section A",
-          marks: 4,
-          text: "Which of these are non-conservative forces?",
-          figureType: "none",
-          figureData: "",
-          options: ["Friction", "Gravity", "Viscous Drag", "Electrostatic"],
-          correct: [0, 2],
-          correctInt: null,
-        },
-        {
-          _comment: "TYPE 4: Chemistry MCQ with SMILES",
-          type: "mcq",
-          section: "Section B",
-          marks: 4,
-          text: "Identify this IUPAC structure:",
-          figureType: "smiles",
-          figureData: "CC(=O)OC1=CC=CC=C1C(=O)O",
-          options: ["Aspirin", "Paracetamol", "Benzene", "Phenol"],
-          correct: [0],
-          correctInt: null,
-        },
-      ],
-    };
-    const blob = new Blob([JSON.stringify(universalTemplate, null, 2)], {
-      type: "application/json",
-    });
-    const url = URL.createObjectURL(blob);
-    const a = document.createElement("a");
-    a.href = url;
-    a.download = "examitop_universal_template.json";
-    a.click();
-  };
+  const addQRef = useRef(addQ);
+  const duplicateQRef = useRef(duplicateQ);
 
-  //   2. SMART JSON VALIDATOR & IMPORTER
-  const validateAndImportJSON = (rawText) => {
-    let errors = [];
-    let parsedData;
+  useEffect(() => {
+    addQRef.current = addQ;
+    duplicateQRef.current = duplicateQ;
+  });
 
-    // Phase 1: Syntax Check (Missing commas, brackets, etc.)
-    try {
-      parsedData = JSON.parse(rawText);
-    } catch (e) {
-      setJsonModal({
-        text: rawText,
-        errors: [
-          `🚨 Syntax Error: ${e.message}. Please check for missing commas, unclosed brackets, or extra quotes.`,
-        ],
-      });
-      return;
-    }
+  // Scoped Keyboard Shortcuts + Escape modal dismiss
+  const hasModalOrMenuOpen = Boolean(
+    jsonHubOpen ||
+      sysAlert ||
+      createGuideModalOpen ||
+      preFlightModalOpen ||
+      mismatchModal ||
+      limitExceededModal ||
+      successModal,
+  );
 
-    // Determine if it's an array directly or an object containing a 'questions' array
-    let qArray = Array.isArray(parsedData)
-      ? parsedData
-      : parsedData.questions
-        ? parsedData.questions
-        : null;
-
-    if (!qArray || !Array.isArray(qArray)) {
-      setJsonModal({
-        text: rawText,
-        errors: [
-          "🚨 Structure Error: JSON must be an Array of questions OR an object containing a 'questions' array.",
-        ],
-      });
-      return;
-    }
-
-    // Phase 2: Deep Schema Validation (Finding exact logical mistakes)
-    const mappedData = [];
-    let importedSections = new Set(
-      sections
-        .split(",")
-        .map((s) => s.trim())
-        .filter((s) => s),
-    );
-
-    qArray.forEach((q, idx) => {
-      let qNum = idx + 1;
-
-      if (!q.text || q.text.trim() === "")
-        errors.push(
-          `❌ Question ${qNum}: Missing 'text' (Question body cannot be empty).`,
-        );
-      if (!q.type || !["mcq", "msq", "integer", "subjective"].includes(q.type))
-        errors.push(
-          `❌ Question ${qNum}: Invalid type. Must be 'mcq', 'msq', 'integer', or 'subjective'.`,
-        );
-
-      if (q.type === "mcq" || q.type === "msq") {
-        if (!q.options || !Array.isArray(q.options) || q.options.length < 2)
-          errors.push(
-            `❌ Question ${qNum} (${q.type}): Must have an 'options' array with at least 2 choices.`,
-          );
-        if (!q.correct || !Array.isArray(q.correct) || q.correct.length === 0)
-          errors.push(
-            `❌ Question ${qNum} (${q.type}): Missing 'correct' array (e.g., [0] for A).`,
-          );
+  useEffect(() => {
+    const handleKeyDown = (e) => {
+      if (e.key === "Escape") {
+        if (isProcessingSave) return;
+        if (jsonHubOpen) setJsonHubOpen(false);
+        else if (sysAlert) setSysAlert(null);
+        else if (createGuideModalOpen) setCreateGuideModalOpen(false);
+        else if (preFlightModalOpen) setPreFlightModalOpen(false);
+        else if (mismatchModal) setMismatchModal(null);
+        else if (limitExceededModal) setLimitExceededModal(false);
+        return;
       }
 
+      if (hasModalOrMenuOpen) return;
+      if (activeTab !== "editor" && activeTab !== "preview") return;
+
+      const tag = e.target.tagName?.toLowerCase();
       if (
-        q.type === "integer" &&
-        (q.correctInt === undefined ||
-          q.correctInt === null ||
-          q.correctInt === "")
+        tag === "input" ||
+        tag === "textarea" ||
+        tag === "select" ||
+        e.target.isContentEditable
       ) {
-        errors.push(
-          `❌ Question ${qNum} (integer): Missing 'correctInt' value.`,
-        );
+        return;
       }
 
-      // If no errors for this specific question, map it to be ready for import
-      if (errors.length === 0) {
-        if (q.section) importedSections.add(q.section);
-        mappedData.push({
-          id: Date.now() + Math.random() + idx,
-          type: q.type || "mcq",
-          text: q.text || "",
-          figureType: q.figureType || "none",
-          figureData: q.figureData || "",
-          marks: q.marks || 4,
-          options: q.options || ["", "", "", ""],
-          correct: q.correct || [],
-          correctInt: q.correctInt !== undefined ? q.correctInt : null,
-          modelAnswer: q.modelAnswer || "",
-          explanation: q.explanation || "",
-          section: q.section || "",
-        });
+      if (e.key === "ArrowLeft") {
+        e.preventDefault();
+        setActiveQIndex((prev) => Math.max(0, prev - 1));
+      } else if (e.key === "ArrowRight") {
+        e.preventDefault();
+        setActiveQIndex((prev) => Math.min(qList.length - 1, prev + 1));
+      } else if (e.altKey && (e.key === "n" || e.key === "N")) {
+        e.preventDefault();
+        addQRef.current?.("mcq");
+      } else if ((e.ctrlKey || e.metaKey) && (e.key === "d" || e.key === "D")) {
+        e.preventDefault();
+        duplicateQRef.current?.(activeQIndex);
       }
-    });
-
-    // Phase 3: Action based on Validation
-    if (errors.length > 0) {
-      // Show editor modal with errors
-      setJsonModal({ text: JSON.stringify(parsedData, null, 2), errors });
-    } else {
-      // 100% Perfect! Import it.
-      setSections(Array.from(importedSections).join(", "));
-      if (!Array.isArray(parsedData)) {
-        if (parsedData.title) setTitle(parsedData.title);
-        if (parsedData.subject) setSubject(parsedData.subject);
-        if (parsedData.duration) setDuration(Number(parsedData.duration));
-        if (parsedData.totalMarks) setTotalMarks(Number(parsedData.totalMarks));
-        if (parsedData.negMarking) setNegMarking(Number(parsedData.negMarking));
-        if (parsedData.sectionRules) setSectionRules(parsedData.sectionRules);
-      }
-      setQList([...qList, ...mappedData]);
-      setJsonModal(null); // Close modal if open
-      setSysAlert({
-        title: "Import Successful",
-        msg: `${mappedData.length} questions mapped perfectly from JSON.`,
-        type: "success",
-      });
-    }
-  };
-
-  const handleImport = (e) => {
-    const file = e.target.files[0];
-    if (!file) return;
-    const reader = new FileReader();
-    reader.onload = (evt) => {
-      validateAndImportJSON(evt.target.result);
     };
-    reader.readAsText(file);
-    e.target.value = ""; // Reset file input
+    window.addEventListener("keydown", handleKeyDown);
+    return () => window.removeEventListener("keydown", handleKeyDown);
+  }, [
+    qList.length,
+    activeQIndex,
+    activeTab,
+    hasModalOrMenuOpen,
+    jsonHubOpen,
+    sysAlert,
+    createGuideModalOpen,
+    preFlightModalOpen,
+    mismatchModal,
+    limitExceededModal,
+    isProcessingSave,
+  ]);
+
+  const insertSymbol = (sym) => {
+    const textarea = qTextareaRef.current;
+    if (!textarea) return;
+    const start = textarea.selectionStart || 0;
+    const end = textarea.selectionEnd || 0;
+    const curText = qList[activeQIndex]?.text || "";
+    const nextText =
+      curText.substring(0, start) + sym + curText.substring(end);
+    updateQ(activeQIndex, "text", nextText);
+
+    clearTimeout(symbolFocusTimerRef.current);
+    symbolFocusTimerRef.current = setTimeout(() => {
+      textarea.focus();
+      textarea.setSelectionRange(start + sym.length, start + sym.length);
+    }, 10);
   };
 
-  // 🛡️ UNIVERSAL CANVAS IMAGE COMPRESSOR (95% Size Reduction, Eliminates Firebase 16MB Write Limit Crash)
   const handleImageUpload = (e, qIndex) => {
-    const file = e.target.files?.[0];
+    const inputEl = e.target;
+    const file = inputEl?.files?.[0];
+    if (inputEl) inputEl.value = "";
     if (!file) return;
 
-    // 1. Strict File Type Validation
     if (!file.type || !file.type.startsWith("image/")) {
       setSysAlert({
         title: "Invalid File Type",
         msg: "Please upload a valid image file (PNG, JPG, WebP, GIF).",
         type: "warning",
       });
-      e.target.value = "";
       return;
     }
 
-    // 2. Input Size Ceiling (10MB)
     if (file.size > 10 * 1024 * 1024) {
       setSysAlert({
         title: "File Too Large",
-        msg: "Please keep original images under 10MB.",
+        msg: "Please keep diagram images under 10MB.",
         type: "warning",
       });
-      e.target.value = "";
       return;
     }
 
     const reader = new FileReader();
     reader.onerror = () => {
       setSysAlert({
-        title: "Read Error",
-        msg: "Failed to read the selected image file.",
+        title: "Image Read Failed",
+        msg: "Could not read the selected image file.",
         type: "error",
       });
-      e.target.value = "";
     };
-
     reader.onload = (evt) => {
       const img = new Image();
       img.onerror = () => {
         setSysAlert({
-          title: "Corrupt Image",
-          msg: "The image format is corrupt or unsupported.",
-          type: "error",
+          title: "Corrupt Image File",
+          msg: "The uploaded file could not be decoded as a valid image.",
+          type: "warning",
         });
-        e.target.value = "";
       };
-
       img.onload = () => {
         try {
           const maxDim = 1200;
@@ -647,148 +997,215 @@ export default function CreateTest() {
           canvas.width = Math.max(1, width);
           canvas.height = Math.max(1, height);
           const ctx = canvas.getContext("2d");
-
           if (!ctx) {
-            // Fallback to raw base64 if canvas 2D context is unavailable
             updateQ(qIndex, "figureData", evt.target.result);
             return;
           }
 
-          // Render with smooth image smoothing
           ctx.imageSmoothingEnabled = true;
           ctx.imageSmoothingQuality = "high";
           ctx.drawImage(img, 0, 0, width, height);
 
-          // WebP export with JPEG fallback
-          let compressedDataUrl = canvas.toDataURL("image/webp", 0.82);
-          if (!compressedDataUrl.startsWith("data:image/webp")) {
-            compressedDataUrl = canvas.toDataURL("image/jpeg", 0.82);
+          let compressed = canvas.toDataURL("image/webp", 0.82);
+          if (!compressed.startsWith("data:image/webp")) {
+            compressed = canvas.toDataURL("image/jpeg", 0.82);
           }
-
-          updateQ(qIndex, "figureData", compressedDataUrl);
-        } catch (canvasErr) {
-          console.warn("Canvas compression fallback:", canvasErr);
+          updateQ(qIndex, "figureData", compressed);
+        } catch {
           updateQ(qIndex, "figureData", evt.target.result);
-        } finally {
-          e.target.value = ""; // Reset input so re-upload works
         }
       };
-
       img.src = evt.target.result;
     };
-
     reader.readAsDataURL(file);
   };
 
-  const saveTest = () => {
-    // Early Block Agar Tokens Zero Hain
+  const saveTest = (bypassReview = false, bypassMismatch = false) => {
+    if (!isOffline && isFetchingQuota) {
+      showToast("⏳ Verifying account token balance, please wait...");
+      return;
+    }
+
     const hasTokens = isUnlimited || userQuota > 0;
-    if (!isOffline && !isFetchingQuota && !hasTokens) {
+    if (!isOffline && !hasTokens) {
       setLimitExceededModal(true);
       return;
     }
-    //  Teeno Alerts ko SysAlert se replace kar diya
+
     if (!isOffline && !currentUser) {
       setSysAlert({
-        title: "Authentication Error",
-        msg: "Login Required! You need to log in to save this test to the cloud.",
+        title: "Authentication Required",
+        msg: "Please log in to publish assessments to the cloud database.",
         type: "error",
       });
       return;
     }
-    if (!title.trim()) {
+
+    if (!title.trim() || title.length > 200) {
+      setActiveTab("settings");
+      setHasReviewedSettings(true);
       setSysAlert({
-        title: "Missing Field",
-        msg: "Please enter a test title before saving.",
-        type: "warning",
-      });
-      return;
-    }
-    if (!qList.length) {
-      setSysAlert({
-        title: "Empty Test",
-        msg: "Please add at least one question to the test.",
+        title: "Invalid Assessment Title",
+        msg: "Please provide an assessment title (1 to 200 characters) before publishing.",
         type: "warning",
       });
       return;
     }
 
-    //VALIDATION LOGIC
-    if (resultVis === "scheduled" && !resultPublishTime) {
+    if (qList.length === 0 || qList.length > MAX_QUESTIONS_PER_TEST) {
       setSysAlert({
-        title: "Action Required",
-        msg: "Please set a valid Date & Time for the scheduled result.",
+        title: "Invalid Question Count",
+        msg: `Assessment must contain between 1 and ${MAX_QUESTIONS_PER_TEST} questions.`,
         type: "warning",
       });
       return;
     }
 
-    //  Strict Evaluation Key Validation (Isko bhi SysAlert kar diya)
+    const parsedDuration = Number(duration);
+    if (
+      !Number.isFinite(parsedDuration) ||
+      parsedDuration < MIN_EXAM_DURATION ||
+      parsedDuration > MAX_EXAM_DURATION
+    ) {
+      setActiveTab("settings");
+      setHasReviewedSettings(true);
+      setSysAlert({
+        title: "Invalid Duration",
+        msg: `Exam duration must be between ${MIN_EXAM_DURATION} and ${MAX_EXAM_DURATION} minutes.`,
+        type: "warning",
+      });
+      return;
+    }
+
+    const parsedNeg = Number(negMarking || 0);
+    if (
+      !Number.isFinite(parsedNeg) ||
+      parsedNeg < 0 ||
+      parsedNeg > MAX_NEGATIVE_MARKING
+    ) {
+      setActiveTab("settings");
+      setHasReviewedSettings(true);
+      setSysAlert({
+        title: "Invalid Negative Marking",
+        msg: `Negative marking penalty must be between 0 and ${MAX_NEGATIVE_MARKING}.`,
+        type: "warning",
+      });
+      return;
+    }
+
+    if (expiryDate && !isFutureTimestamp(expiryDate)) {
+      setActiveTab("settings");
+      setHasReviewedSettings(true);
+      setSysAlert({
+        title: "Invalid Intake Deadline",
+        msg: "Hall intake deadline must be a valid future date and time.",
+        type: "warning",
+      });
+      return;
+    }
+
+    if (resultVis === "scheduled") {
+      const pubMs = resultPublishTime ? new Date(resultPublishTime).getTime() : NaN;
+      if (!resultPublishTime || !Number.isFinite(pubMs)) {
+        setActiveTab("settings");
+        setHasReviewedSettings(true);
+        setSysAlert({
+          title: "Schedule Date Missing",
+          msg: "Please specify a valid Date & Time for automatic result publication.",
+          type: "warning",
+        });
+        return;
+      }
+    }
+
     for (let i = 0; i < qList.length; i++) {
       const q = qList[i];
-      if (q.type === "mcq" || q.type === "msq") {
-        if (!q.correct || q.correct.length === 0) {
-          setSysAlert({
-            title: "Action Required",
-            msg: `Please mark the correct option for Question ${i + 1}.`,
-            type: "warning",
-          });
-          return;
-        }
+      const qErr = validateQuestionItem(q, i);
+      if (qErr) {
+        setActiveQIndex(i);
+        setActiveTab("editor");
+        setSysAlert({
+          title: "Question Validation Issue",
+          msg: qErr,
+          type: "warning",
+        });
+        return;
       }
-      if (q.type === "integer") {
-        if (
-          q.correctInt === null ||
-          q.correctInt === undefined ||
-          q.correctInt === ""
-        ) {
-          setSysAlert({
-            title: "Action Required",
-            msg: `Please enter the correct integer answer for Question ${i + 1}.`,
-            type: "warning",
-          });
-          return;
-        }
+
+      if (q.figureType === "svg" && q.figureData && !sanitizeSvg(q.figureData)) {
+        setActiveQIndex(i);
+        setActiveTab("editor");
+        setSysAlert({
+          title: "Invalid Question Diagram",
+          msg: `Question ${i + 1}: Raw SVG markup is malformed or unsafe.`,
+          type: "warning",
+        });
+        return;
       }
     }
 
-    // 🧮 Smart Algorithmic Marks Validation (O(N) with Section Optional Rules)
-    if (calculatedExpectedMarks !== totalMarks) {
-      setMismatchModal({ entered: totalMarks, actual: calculatedExpectedMarks });
+    const effectiveTotal = autoSyncMarks
+      ? calculatedExpectedMarks
+      : Number(totalMarks || 0);
+    if (
+      !bypassMismatch &&
+      !autoSyncMarks &&
+      calculatedExpectedMarks !== Number(totalMarks || 0)
+    ) {
+      setMismatchModal({
+        entered: Number(totalMarks || 0),
+        actual: calculatedExpectedMarks,
+        breakdown: marksAnalysis.breakdown,
+        hasOptionalCap: marksAnalysis.hasOptionalCap,
+      });
       return;
     }
 
-    proceedWithSave(totalMarks);
+    if (!bypassReview) {
+      setPreFlightModalOpen(true);
+      return;
+    }
+
+    proceedWithSave(effectiveTotal);
   };
 
   const proceedWithSave = async (finalMarks) => {
     setIsProcessingSave(true);
-
     const testId = Date.now().toString();
-    const generateTestCode = () => {
+
+    const generateCleanCode = () => {
       const chars = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789";
       let res = "";
-      // 8 ki jagah wapas 6 kar diya gaya hai
       for (let i = 0; i < 6; i++) {
         res += chars.charAt(Math.floor(Math.random() * chars.length));
       }
       return res;
     };
-    const testCode = generateTestCode();
-    const parsedSections = sections
-      .split(",")
-      .map((s) => s.trim())
-      .filter((s) => s);
 
+    const effectiveSections =
+      parsedSectionsArray.length > 0
+        ? parsedSectionsArray
+        : marksAnalysis.breakdown
+            .map((b) => b.section)
+            .filter((s) => s && s !== "General");
+
+    const cleanedRules = {};
+    for (const [k, v] of Object.entries(sectionRules || {})) {
+      const lim = Number(v);
+      const ck = String(k || "").trim();
+      if (ck && Number.isFinite(lim) && lim > 0) cleanedRules[ck] = lim;
+    }
+
+    const testCode = generateCleanCode();
     const testMetadata = {
       id: testId,
       code: testCode,
       title,
       subject,
-      duration,
-      sections: parsedSections,
-      totalMarks: finalMarks,
-      negMarking,
+      duration: Number(duration),
+      sections: effectiveSections,
+      totalMarks: Number(finalMarks),
+      negMarking: Number(negMarking),
       expiryDate,
       access,
       resultVis,
@@ -798,13 +1215,15 @@ export default function CreateTest() {
       showPalette,
       allowNav,
       randomOrder,
+      shuffleQs: randomOrder,
       shuffleOpts,
       antiCheat,
       fullScreenMode,
+      radarVisible: access === "open",
       creatorUid: isOffline ? "offline_creator" : currentUser?.uid,
       released: false,
       isActive: true,
-      sectionRules,
+      sectionRules: cleanedRules,
       createdAt: new Date().toLocaleDateString("en-IN"),
       isLocal: isOffline,
       questionCount: qList.length,
@@ -813,28 +1232,15 @@ export default function CreateTest() {
 
     try {
       if (isOffline) {
-        let localTests = JSON.parse(
-          localStorage.getItem("examitop_offline_tests") || "[]",
-        );
-        localTests.push({ ...testMetadata, questions: qList, submissions: [] });
-        localStorage.setItem(
-          "examitop_offline_tests",
-          JSON.stringify(localTests),
-        );
+        saveOfflineTestSafe({
+          ...testMetadata,
+          questions: qList,
+          submissions: [],
+        });
       } else {
-        // 🛡️ ZERO-TRUST FIX: Bulletproof Token Fetch using Modular SDK
-        let token = "";
-        try {
-          const activeUser = auth.currentUser;
-          if (!activeUser) throw new Error("Not logged in");
-          // 🔥 The absolute fix for "o.getIdToken is not a function"
-          token = await getIdToken(activeUser, true);
-        } catch (err) {
-          console.error("Token fetch failed:", err);
-          throw new Error(
-            "User session expired or invalid. Please refresh the page and try again.",
-          );
-        }
+        const activeUser = auth.currentUser;
+        if (!activeUser) throw new Error("Not logged in");
+        const token = await getIdToken(activeUser, true);
 
         const response = await fetch("/api/tests/create", {
           method: "POST",
@@ -843,1322 +1249,795 @@ export default function CreateTest() {
             Authorization: `Bearer ${token}`,
           },
           body: JSON.stringify({
-            testId: testId,
-            testMetadata: testMetadata,
+            testId,
+            testMetadata,
             testQuestions: qList,
           }),
         });
 
-        const responseData = await response.json();
-
+        const data = await response.json();
         if (!response.ok) {
           if (response.status === 402) {
+            setPreFlightModalOpen(false);
             setMismatchModal(null);
             setLimitExceededModal(true);
             setIsProcessingSave(false);
             return;
           }
-          throw new Error(responseData.error || "Failed to publish test.");
+          throw new Error(data.error || "Failed to publish test.");
         }
       }
 
-      // Cleanup
       const userIdent = currentUser
         ? currentUser.uid
         : isOffline
           ? "offline_user"
           : "guest";
-      localStorage.removeItem("exam_draft_creator_" + userIdent);
+      latestDraftRef.current = null;
+      latestCursorRef.current = null;
+      clearTimeout(autoSaveTimerRef.current);
+      clearTimeout(cursorSaveTimerRef.current);
+      await removeCreatorDraft(userIdent);
+      if (typeof window !== "undefined") {
+        try {
+          window.sessionStorage.removeItem("examitop_studio_active_session");
+          writeRouteUiState(`create_studio::${userIdent}`, null);
+        } catch {
+          // Ignore
+        }
+      }
+      setDraftSyncState("idle");
 
+      setPreFlightModalOpen(false);
       setMismatchModal(null);
       setIsProcessingSave(false);
       setSuccessModal({
         code: testCode,
         mode: isOffline ? "Local Device" : "Cloud",
+        title: title.trim() || "Untitled Assessment",
+        subject: subject.trim(),
+        questionCount: qList.length,
+        totalMarks: Number(finalMarks),
+        duration: Number(duration),
+        access,
       });
-
-      // Refresh local quota UI
-      setUserQuota((prev) => Math.max(0, prev - 1));
-    } catch (error) {
-      console.error("Save Error:", error);
+      if (!isOffline && currentUser?.uid) {
+        broadcastCacheInvalidation(
+          currentUser.uid,
+          ["examiner_tests", "create_quota"],
+          "test_published",
+        );
+      }
+      if (!isOffline && !isUnlimited) {
+        setUserQuota((prev) => {
+          const nextQ = Math.max(0, prev - 1);
+          if (currentUser?.uid) {
+            setSwrCache(currentUser.uid, "create_quota", {
+              quota: nextQ,
+              isUnlimited: false,
+            });
+          }
+          return nextQ;
+        });
+      }
+    } catch (err) {
+      console.error("Save Error:", err);
+      setPreFlightModalOpen(false);
       setIsProcessingSave(false);
-      setSysAlert({ title: "Error", msg: error.message, type: "error" });
+      setSysAlert({ title: "Publish Error", msg: err.message, type: "error" });
     }
   };
 
-  if (authLoading)
-    return (
-      <div className="spinner-container" style={{ paddingTop: "10vh" }}>
-        <div className="spinner"></div>
-      </div>
+  const downloadTemplate = () => {
+    const template = {
+      title: "Sample Engineering Exam",
+      subject: "Science & Engineering",
+      duration: 180,
+      totalMarks: 16,
+      sections: ["Section A", "Section B"],
+      sectionRules: { "Section B": 5 },
+      questions: [
+        {
+          type: "mcq",
+          section: "Section A",
+          marks: 4,
+          text: "What is the molecular formula of Benzene?",
+          figureType: "smiles",
+          figureData: "c1ccccc1",
+          options: ["C6H6", "C6H12", "C7H8", "CH4"],
+          correct: [0],
+          correctInt: null,
+          explanation:
+            "Benzene has the formula C6H6 with a delocalized aromatic ring.",
+        },
+        {
+          type: "integer",
+          section: "Section B",
+          marks: 4,
+          text: "Calculate the value of $2^5 - 30$.",
+          figureType: "none",
+          figureData: "",
+          options: [],
+          correct: [],
+          correctInt: 2,
+          explanation: "$2^5 = 32$, and $32 - 30 = 2$.",
+        },
+      ],
+    };
+    const blob = new Blob([JSON.stringify(template, null, 2)], {
+      type: "application/json",
+    });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement("a");
+    a.href = url;
+    a.download = "examitop_template.json";
+    a.click();
+    setTimeout(() => URL.revokeObjectURL(url), 1000);
+  };
+
+  const handleFileUpload = (e) => {
+    const file = e.target.files?.[0];
+    if (!file) return;
+
+    if (file.size > MAX_JSON_FILE_BYTES) {
+      setSysAlert({
+        title: "JSON File Too Large",
+        msg: `Please keep uploaded JSON files under ${Math.round(MAX_JSON_FILE_BYTES / (1024 * 1024))}MB to prevent browser memory overload.`,
+        type: "warning",
+      });
+      e.target.value = "";
+      return;
+    }
+
+    const reader = new FileReader();
+    reader.onload = (evt) => {
+      const content = evt.target?.result;
+      if (typeof content === "string") {
+        setJsonEditorText(content);
+        setJsonDirty(true);
+        setSmartJsonErrors([]);
+        setDetailedJsonDiagnostics(null);
+        setActiveTab("json");
+        const repairRes = smartRepairJSON(content);
+        if (repairRes.success) {
+          setJsonEditorText(repairRes.text);
+          setJsonImportMode(Array.isArray(repairRes.parsed) ? "append" : "replace");
+          triggerJsonSuccess("✨ File loaded and formatted cleanly!");
+        } else {
+          setJsonImportMode("append");
+        }
+      }
+    };
+    reader.onerror = () => {
+      setSysAlert({
+        title: "File Read Failed",
+        msg: "Could not read the selected JSON file. Please check file permissions and try again.",
+        type: "error",
+      });
+    };
+    reader.readAsText(file);
+    e.target.value = "";
+  };
+
+  const handleAutoRepair = () => {
+    if (!jsonEditorText.trim()) {
+      setSmartJsonErrors(["No JSON content to repair."]);
+      setDetailedJsonDiagnostics(null);
+      return;
+    }
+    const res = smartRepairJSON(jsonEditorText);
+    if (res.success) {
+      setJsonEditorText(res.text);
+      setSmartJsonErrors([]);
+      setDetailedJsonDiagnostics(null);
+      triggerJsonSuccess(
+        "✨ Auto-repaired & formatted successfully! Math formulas & quotes secured.",
+      );
+    } else {
+      const diag = analyzeJsonError(jsonEditorText, res.error);
+      setDetailedJsonDiagnostics(diag);
+      setSmartJsonErrors([
+        `Auto-Repair could not resolve Line ${diag.line}, Col ${diag.col}: ${diag.errorMsg}`,
+        diag.suggestion,
+      ]);
+    }
+  };
+
+  const handleSmartImport = () => {
+    if (!jsonEditorText.trim()) {
+      setSmartJsonErrors(["Please paste or type JSON before importing."]);
+      setDetailedJsonDiagnostics(null);
+      return;
+    }
+
+    let parsed;
+    try {
+      parsed = JSON.parse(jsonEditorText);
+      setDetailedJsonDiagnostics(null);
+    } catch (e) {
+      const diag = analyzeJsonError(jsonEditorText, e.message);
+      setDetailedJsonDiagnostics(diag);
+      setSmartJsonErrors([
+        `🚫 IMPORT BLOCKED: Raw JSON contains syntax errors at Line ${diag.line}, Col ${diag.col}.`,
+        `Reason: ${diag.errorMsg}`,
+        diag.suggestion,
+        `👉 Action Required: Click "🪄 Auto-Repair & Format" above, inspect the live preview cards on the right, and then click Import.`,
+      ]);
+      showToast("❌ Import Blocked: Fix JSON syntax errors first!");
+      return;
+    }
+
+    const qArray = Array.isArray(parsed)
+      ? parsed
+      : Array.isArray(parsed.questions)
+        ? parsed.questions
+        : null;
+
+    if (!qArray || qArray.length === 0) {
+      setSmartJsonErrors([
+        "Invalid structure. JSON must be a non-empty array of questions or contain a 'questions' array.",
+      ]);
+      showToast("❌ Import Blocked: Invalid JSON root structure!");
+      return;
+    }
+
+    if (qArray.length > MAX_QUESTIONS_PER_TEST) {
+      setSmartJsonErrors([
+        `Import exceeds limit: Maximum ${MAX_QUESTIONS_PER_TEST} questions per assessment allowed (found ${qArray.length}).`,
+      ]);
+      showToast(`❌ Import Blocked: Exceeds ${MAX_QUESTIONS_PER_TEST} questions limit!`);
+      return;
+    }
+
+    const errors = [];
+    const mapped = [];
+    const newSecs = new Set(
+      jsonImportMode === "replace" ? [] : parsedSectionsArray,
     );
-  if (!isOffline && userRole !== "examiner" && userRole !== "admin") {
+    if (!Array.isArray(parsed) && Array.isArray(parsed.sections)) {
+      parsed.sections.forEach((s) => {
+        if (s && String(s).trim()) newSecs.add(String(s).trim());
+      });
+    }
+
+    qArray.forEach((q, idx) => {
+      const qNum = idx + 1;
+      if (!q || typeof q !== "object") {
+        errors.push(`Question #${qNum}: Must be a valid JSON object.`);
+        return;
+      }
+      if (!q.text?.trim()) {
+        errors.push(`Question #${qNum}: Question statement text is empty.`);
+      }
+      const actualType = q.type || "mcq";
+      if (!ALLOWED_QUESTION_TYPES.has(actualType)) {
+        errors.push(
+          `Question #${qNum}: Invalid type '${q.type}'. Allowed: mcq, msq, integer, subjective.`,
+        );
+      }
+      const qMarks = q.marks === undefined ? 4 : Number(q.marks);
+      if (!Number.isFinite(qMarks) || qMarks < 0) {
+        errors.push(`Question #${qNum}: Marks must be 0 or a positive number.`);
+      }
+
+      const figType = q.figureType || "none";
+      const figData = q.figureData || "";
+      const figErr = validateQuestionFigure(figType, figData);
+      let safeFigureData = figData;
+      if (figErr) {
+        errors.push(`Question #${qNum}: ${figErr}`);
+      } else if (figType === "svg" && figData) {
+        safeFigureData = sanitizeSvg(figData);
+        if (!safeFigureData) {
+          errors.push(`Question #${qNum}: Raw SVG markup failed security sanitization.`);
+        }
+      }
+
+      if (actualType === "mcq" || actualType === "msq") {
+        if (!Array.isArray(q.options) || q.options.length < 2) {
+          errors.push(
+            `Question #${qNum}: MCQ/MSQ must contain at least 2 options.`,
+          );
+        } else if (q.options.some((opt) => !String(opt ?? "").trim())) {
+          errors.push(`Question #${qNum}: MCQ/MSQ options cannot be empty.`);
+        }
+        const normalizedCorrect = Array.isArray(q.correct)
+          ? q.correct
+          : typeof q.correct === "number"
+            ? [q.correct]
+            : [];
+        if (normalizedCorrect.length === 0) {
+          errors.push(
+            `Question #${qNum}: Missing correct answers array (e.g. "correct": [0]).`,
+          );
+        } else if (
+          Array.isArray(q.options) &&
+          normalizedCorrect.some(
+            (c) => !Number.isInteger(c) || c < 0 || c >= q.options.length,
+          )
+        ) {
+          errors.push(
+            `Question #${qNum}: 'correct' index is out of bounds for options array.`,
+          );
+        }
+      }
+      if (
+        actualType === "integer" &&
+        (q.correctInt === null ||
+          q.correctInt === undefined ||
+          q.correctInt === "" ||
+          !Number.isFinite(Number(q.correctInt)))
+      ) {
+        errors.push(
+          `Question #${qNum}: Missing or invalid 'correctInt' numeric integer answer.`,
+        );
+      }
+
+      if (hasNakedLatex(q.text)) {
+        errors.push(
+          `Question #${qNum}: LaTeX formula found without MathJax delimiters ($...$). Wrap equations in $...$ or $$...$$ (e.g. "$$x = \\\\frac{-b \\\\pm \\\\sqrt{D}}{2a}$$") so MathJax can render them correctly.`,
+        );
+      }
+      if (Array.isArray(q.options)) {
+        q.options.forEach((opt, oIdx) => {
+          if (hasNakedLatex(opt)) {
+            errors.push(
+              `Question #${qNum} (Option ${String.fromCharCode(65 + oIdx)}): LaTeX formula missing MathJax delimiters ($...$). Wrap in $...$ (e.g. "$\\frac{16}{15}$").`,
+            );
+          }
+        });
+      }
+
+      if (q.section) newSecs.add(String(q.section).trim());
+      mapped.push({
+        id: makeQuestionId() + "_" + idx,
+        type: actualType,
+        text: q.text || "",
+        figureType: figType,
+        figureData: safeFigureData,
+        marks: Number.isFinite(qMarks) && qMarks >= 0 ? qMarks : 4,
+        options:
+          q.options ||
+          (actualType === "integer" || actualType === "subjective"
+            ? []
+            : ["", "", "", ""]),
+        correct: Array.isArray(q.correct)
+          ? q.correct
+          : typeof q.correct === "number"
+            ? [q.correct]
+            : [],
+        correctInt:
+          q.correctInt !== undefined &&
+          q.correctInt !== null &&
+          q.correctInt !== ""
+            ? Number(q.correctInt)
+            : null,
+        explanation: q.explanation || "",
+        section: q.section ? String(q.section).trim() : "",
+      });
+    });
+
+    if (errors.length > 0) {
+      setSmartJsonErrors(errors);
+      showToast(
+        `❌ Import Blocked: ${errors.length} validation issue${errors.length > 1 ? "s" : ""} found!`,
+      );
+      return;
+    }
+
+    setSections(Array.from(newSecs).join(", "));
+    if (!Array.isArray(parsed)) {
+      if (parsed.title) setTitle(String(parsed.title).slice(0, 200));
+      if (parsed.subject) setSubject(String(parsed.subject).slice(0, 200));
+      if (parsed.duration !== undefined) {
+        const d = Number(parsed.duration);
+        if (Number.isFinite(d)) {
+          setDuration(
+            Math.min(MAX_EXAM_DURATION, Math.max(MIN_EXAM_DURATION, Math.round(d))),
+          );
+        }
+      }
+      if (parsed.totalMarks !== undefined && Number.isFinite(Number(parsed.totalMarks))) {
+        setTotalMarks(Math.max(0, Number(parsed.totalMarks)));
+        setAutoSyncMarks(false);
+      }
+      if (parsed.negMarking !== undefined && Number.isFinite(Number(parsed.negMarking))) {
+        setNegMarking(
+          Math.min(MAX_NEGATIVE_MARKING, Math.max(0, Math.abs(Number(parsed.negMarking)))),
+        );
+      }
+      if (parsed.sectionRules && typeof parsed.sectionRules === "object") {
+        const cleanRules = {};
+        for (const [k, v] of Object.entries(parsed.sectionRules)) {
+          const cleanSec = String(k || "").trim();
+          const lim = Math.floor(Number(v));
+          if (cleanSec && Number.isFinite(lim) && lim > 0) {
+            cleanRules[cleanSec] = lim;
+          }
+        }
+        setSectionRules(cleanRules);
+      }
+    }
+    if (jsonImportMode === "replace") {
+      setQList(mapped);
+      setActiveQIndex(0);
+    } else {
+      setQList((prev) => [...prev, ...mapped]);
+    }
+    setJsonDirty(false);
+    setSmartJsonErrors([]);
+    setDetailedJsonDiagnostics(null);
+    setJsonEditorText("");
+    setActiveTab("editor");
+    showToast(
+      jsonImportMode === "replace"
+        ? `🎉 Paper updated with ${mapped.length} questions!`
+        : `🎉 Appended ${mapped.length} questions successfully!`,
+    );
+  };
+
+  const curQ = qList[activeQIndex] || qList[0];
+
+  if (authLoading) {
     return (
-      <div style={{ textAlign: "center", padding: "4rem" }}>
-        <h3>Access Denied</h3>
-        <p>Only Examiners can create tests.</p>
+      <div className="flex items-center justify-center min-h-[60vh]">
+        <div className="w-10 h-10 border-4 border-blue-600 border-t-transparent rounded-full animate-spin"></div>
       </div>
     );
   }
 
+  const isBlockedAuthenticatedStudent =
+    currentUser &&
+    userRole &&
+    userRole !== "examiner" &&
+    userRole !== "admin";
+
+  if (
+    isBlockedAuthenticatedStudent ||
+    (!isOffline && userRole !== "examiner" && userRole !== "admin")
+  ) {
+    return (
+      <div className="max-w-md mx-auto my-20 p-8 text-center bg-white rounded-3xl border border-slate-200 shadow-xl">
+        <div className="w-16 h-16 bg-rose-50 text-rose-500 rounded-2xl flex items-center justify-center text-3xl mx-auto mb-4 border border-rose-100">
+          <i className="ti ti-lock"></i>
+        </div>
+        <h3 className="text-xl font-black text-slate-900 mb-2">
+          Access Restricted
+        </h3>
+        <p className="text-sm font-medium text-slate-500 mb-6">
+          Only authorized examiners and administrators can create tests.
+        </p>
+        <button
+          type="button"
+          onClick={() => router.push("/")}
+          className="w-full py-3 bg-slate-900 hover:bg-slate-800 text-white font-bold rounded-xl text-sm transition-all"
+        >
+          Return Home
+        </button>
+      </div>
+    );
+  }
 
   return (
-    <div className="w-full max-w-[1400px] mx-auto px-4 sm:px-6 md:px-8 py-6 sm:py-8 animate-[fadeIn_0.3s_ease] pb-[30vh]">
-      {/*   NATIVE APP HEADER   */}
-      <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-4 mb-6 sm:mb-8">
-        <div>
-          <h2 className="text-2xl sm:text-[28px] font-black text-slate-800 tracking-tight flex items-center gap-3 m-0">
-            <div className="w-10 h-10 sm:w-12 sm:h-12 rounded-xl bg-gradient-to-br from-indigo-600 to-blue-700 text-white flex items-center justify-center shadow-lg shadow-indigo-600/20 shrink-0">
-              <i className="ti ti-pencil-code text-xl sm:text-2xl"></i>
-            </div>
-            Test Creator Engine
-          </h2>
-          <div className="mt-3 flex gap-2">
+    <div className="w-full min-h-screen bg-slate-50 text-slate-800 flex flex-col font-sans">
+      <StudioHeader
+        title={title}
+        setTitle={setTitle}
+        isOffline={isOffline}
+        toggleOffline={toggleOffline}
+        activeTab={activeTab}
+        setActiveTab={setActiveTab}
+        hasReviewedSettings={hasReviewedSettings}
+        setHasReviewedSettings={setHasReviewedSettings}
+        setIsSidebarOpen={setIsSidebarOpen}
+        openJsonStudio={openJsonStudio}
+        jsonHubOpen={jsonHubOpen}
+        setJsonHubOpen={setJsonHubOpen}
+        handleFileUpload={handleFileUpload}
+        downloadTemplate={downloadTemplate}
+        openGuideModal={openGuideModal}
+        isFetchingQuota={isFetchingQuota}
+        isUnlimited={isUnlimited}
+        userQuota={userQuota}
+        saveTest={saveTest}
+        isProcessingSave={isProcessingSave}
+        draftSyncState={draftSyncState}
+      />
+
+      {pendingDraft && (
+        <div className="bg-amber-500 text-white px-4 py-2.5 text-xs font-bold flex flex-wrap items-center justify-between gap-3 animate-[slideDown_0.2s_ease]">
+          <div className="flex items-center gap-2">
+            <i className="ti ti-history text-lg"></i>
+            <span>
+              Unsaved draft recovered from local storage (
+              {pendingDraft.qList?.length || 0} questions).
+            </span>
+          </div>
+          <div className="flex items-center gap-2">
             <button
               type="button"
-              onClick={toggleOfflineMode}
-              className={`px-3 py-1.5 rounded-lg text-[11px] font-extrabold uppercase tracking-widest flex items-center gap-1.5 transition-colors border ${isOffline ? "bg-amber-100 text-amber-700 border-amber-200" : "bg-emerald-100 text-emerald-700 border-emerald-200"}`}
-            >
-              <i
-                className={`ti ${isOffline ? "ti-wifi-off" : "ti-cloud"} text-sm`}
-              ></i>
-              {isOffline ? "Offline Mode Active" : "Cloud Sync Active"}
-            </button>
-          </div>
-        </div>
-        <div className="flex flex-wrap sm:flex-nowrap gap-2 sm:gap-3 w-full sm:w-auto mt-2 sm:mt-0">
-          <button
-            className="flex-1 sm:flex-none px-4 py-2.5 bg-white border border-slate-200 text-blue-600 font-bold text-[13px] rounded-xl shadow-sm hover:bg-slate-50 transition-colors flex items-center justify-center gap-2 active:scale-95"
-            onClick={downloadTemplate}
-          >
-            <i className="ti ti-download text-lg"></i>{" "}
-            <span className="hidden sm:inline">JSON</span> Template
-          </button>
-
-          {/* NAYA: Paste JSON Button */}
-          <button
-            className="flex-1 sm:flex-none px-4 py-2.5 bg-white border border-slate-200 text-indigo-600 font-bold text-[13px] rounded-xl shadow-sm hover:bg-slate-50 transition-colors flex items-center justify-center gap-2 active:scale-95"
-            onClick={() => {
-              setPasteText("");
-              setPasteModal(true);
-            }}
-          >
-            <i className="ti ti-clipboard text-lg"></i> Paste{" "}
-            <span className="hidden sm:inline">JSON</span>
-          </button>
-
-          <label className="flex-1 sm:flex-none px-4 py-2.5 bg-white border border-slate-200 text-emerald-600 font-bold text-[13px] rounded-xl shadow-sm hover:bg-slate-50 transition-colors flex items-center justify-center gap-2 cursor-pointer active:scale-95">
-            <i className="ti ti-upload text-lg"></i> Import{" "}
-            <span className="hidden sm:inline">JSON</span>
-            <input
-              type="file"
-              accept=".json"
-              onChange={handleImport}
-              className="hidden"
-            />
-          </label>
-          {(() => {
-            const hasTokens = isUnlimited || userQuota > 0;
-            const isRed = !isOffline && !isFetchingQuota && !hasTokens;
-            return (
-              <button
-                className={`w-full sm:w-auto px-6 py-2.5 text-white font-bold text-[13px] rounded-xl shadow-md transition-all active:scale-95 flex items-center justify-center gap-2 disabled:opacity-70 disabled:cursor-not-allowed ${isRed ? "bg-rose-600 shadow-rose-600/20 hover:bg-rose-700" : "bg-blue-600 shadow-blue-600/20 hover:bg-blue-700"}`}
-                onClick={saveTest}
-                disabled={isProcessingSave}
-              >
-                {/*THE SPINNER FIX */}
-                {isProcessingSave ? (
-                  <>
-                    <i className="ti ti-loader animate-spin text-lg"></i>
-                    Processing...
-                  </>
-                ) : isRed ? (
-                  <>
-                    <i className="ti ti-ban text-lg"></i> Zero Tokens Left
-                  </>
-                ) : (
-                  <>
-                    <i className="ti ti-device-floppy text-lg"></i> Save &
-                    Publish
-                  </>
-                )}
-              </button>
-            );
-          })()}
-        </div>
-      </div>
-
-      {/* SLEEK INLINE DRAFT BANNER (No annoying modals!)  */}
-      {pendingDraft && (
-        <div className="bg-amber-50 border border-amber-200 p-4 sm:p-5 rounded-2xl mb-8 flex flex-col sm:flex-row sm:items-center justify-between gap-4 shadow-sm animate-[slideDown_0.3s_ease]">
-          <div className="flex items-center gap-3">
-            <div className="w-12 h-12 bg-amber-100 text-amber-600 rounded-full flex items-center justify-center shrink-0 shadow-inner">
-              <i className="ti ti-file-symlink text-2xl"></i>
-            </div>
-            <div>
-              <h4 className="text-[15px] font-black text-amber-900 leading-none mb-1.5">
-                Unsaved Draft Recovered
-              </h4>
-              <p className="text-[12px] font-semibold text-amber-700/80 leading-none">
-                Contains {pendingDraft.qList ? pendingDraft.qList.length : 0}{" "}
-                questions. Continue from where you left off?
-              </p>
-            </div>
-          </div>
-          <div className="flex gap-2 w-full sm:w-auto shrink-0">
-            <button
               onClick={handleDiscardDraft}
-              className="flex-1 sm:flex-none px-5 py-2.5 bg-white border border-amber-200 text-amber-700 text-[13px] font-bold rounded-xl hover:bg-amber-100 transition-colors active:scale-95"
+              className="px-3 py-1 bg-amber-600 hover:bg-amber-700 rounded-lg text-white font-bold transition-colors"
             >
               Discard
             </button>
             <button
+              type="button"
               onClick={handleRestoreDraft}
-              className="flex-1 sm:flex-none px-5 py-2.5 bg-amber-500 text-white text-[13px] font-bold rounded-xl shadow-md shadow-amber-500/20 hover:bg-amber-600 transition-colors active:scale-95 flex items-center justify-center gap-1.5"
+              className="px-3 py-1 bg-white text-amber-900 hover:bg-amber-50 rounded-lg font-black transition-colors"
             >
-              <i className="ti ti-refresh text-base"></i> Restore
+              Restore Draft
             </button>
           </div>
         </div>
       )}
 
-      {/*   BENTO BOX CONFIGURATION   */}
-      <div className="grid grid-cols-1 lg:grid-cols-2 gap-5 sm:gap-6 mb-8">
-        {/* Basic Settings Card */}
-        <div className="bg-white p-5 sm:p-6 rounded-2xl border border-slate-200 shadow-[0_4px_20px_rgb(0,0,0,0.03)] flex flex-col">
-          <h3 className="text-[13px] font-extrabold text-slate-800 uppercase tracking-widest mb-5 flex items-center gap-2">
-            <i className="ti ti-settings text-blue-500 text-lg"></i> Basic
-            Settings
-          </h3>
+      <div className="flex-1 flex max-w-[1700px] w-full mx-auto relative items-start overflow-x-clip">
+        <QuestionSidebar
+          isSidebarOpen={isSidebarOpen}
+          setIsSidebarOpen={setIsSidebarOpen}
+          qListCount={qList.length}
+          navSearchQuery={navSearchQuery}
+          setNavSearchQuery={setNavSearchQuery}
+          navFilter={navFilter}
+          setNavFilter={setNavFilter}
+          navViewMode={navViewMode}
+          setNavViewMode={setNavViewMode}
+          displayedQuestions={displayedQuestions}
+          incompleteIds={incompleteIdSet}
+          activeQIndex={activeQIndex}
+          setActiveQIndex={setActiveQIndex}
+          activeTab={activeTab}
+          setActiveTab={setActiveTab}
+          duplicateQ={duplicateQ}
+          rmQ={rmQ}
+          addQ={addQ}
+        />
 
-          <div className="mb-4">
-            <label className="text-[12px] font-bold text-slate-600 mb-1.5 block">
-              Test Title <span className="text-rose-500">*</span>
-            </label>
-            <input
-              type="text"
-              value={title}
-              onChange={(e) => setTitle(e.target.value)}
-              placeholder="e.g. Mid-Term Physics"
-              className="w-full px-4 py-3 bg-slate-50 border border-slate-200 rounded-xl text-sm font-semibold text-slate-700 outline-none focus:border-blue-400 focus:ring-4 focus:ring-blue-100 transition-all"
+        <main
+          ref={mathContainerRef}
+          className={`flex-1 min-w-0 p-3 sm:p-6 ${
+            activeTab === "editor" ? "pb-24 lg:pb-10" : "pb-10"
+          }`}
+        >
+          {activeTab === "editor" && (
+            <QuestionEditor
+              curQ={curQ}
+              activeQIndex={activeQIndex}
+              setActiveQIndex={setActiveQIndex}
+              qListLength={qList.length}
+              parsedSectionsArray={parsedSectionsArray}
+              qTextareaRef={qTextareaRef}
+              showStarterJsonBanner={showStarterJsonBanner}
+              onDismissStarterBanner={() => setStarterBannerDismissed(true)}
+              onOpenJsonStudio={openJsonStudio}
+              insertSymbol={insertSymbol}
+              updateQ={updateQ}
+              changeQuestionType={changeQuestionType}
+              moveQ={moveQ}
+              duplicateQ={duplicateQ}
+              rmQ={rmQ}
+              addQ={addQ}
+              handleImageUpload={handleImageUpload}
+              setCorrectMCQ={setCorrectMCQ}
+              toggleCorrectMSQ={toggleCorrectMSQ}
+              updateOption={updateOption}
+              removeOption={removeOption}
+              addOption={addOption}
             />
-          </div>
-
-          <div className="grid grid-cols-1 sm:grid-cols-2 gap-4 mb-4">
-            <div>
-              <label className="text-[12px] font-bold text-slate-600 mb-1.5 block">
-                Subject
-              </label>
-              <input
-                type="text"
-                value={subject}
-                onChange={(e) => setSubject(e.target.value)}
-                placeholder="e.g. Science"
-                className="w-full px-4 py-3 bg-slate-50 border border-slate-200 rounded-xl text-sm font-semibold text-slate-700 outline-none focus:border-blue-400 transition-all"
-              />
-            </div>
-            <div>
-              <label className="text-[12px] font-bold text-slate-600 mb-1.5 block">
-                Sections (Comma separated)
-              </label>
-              <input
-                type="text"
-                value={sections}
-                onChange={(e) => setSections(e.target.value)}
-                placeholder="e.g. Maths, Physics"
-                className="w-full px-4 py-3 bg-slate-50 border border-slate-200 rounded-xl text-sm font-semibold text-slate-700 outline-none focus:border-blue-400 transition-all"
-              />
-            </div>
-          </div>
-
-          <div className="grid grid-cols-1 sm:grid-cols-2 gap-4 mb-4">
-            <div>
-              <label className="text-[12px] font-bold text-slate-600 mb-1.5 block">
-                Duration (Mins)
-              </label>
-              <div className="relative">
-                <i className="ti ti-clock absolute left-3.5 top-1/2 -translate-y-1/2 text-slate-400 text-lg"></i>
-                <input
-                  type="number"
-                  value={duration}
-                  onChange={(e) => setDuration(Number(e.target.value))}
-                  className="w-full pl-10 pr-4 py-3 bg-slate-50 border border-slate-200 rounded-xl text-sm font-bold text-slate-700 outline-none focus:border-blue-400 transition-all"
-                />
-              </div>
-            </div>
-            <div>
-              <div className="flex justify-between items-center mb-1.5">
-                <label className="text-[12px] font-bold text-slate-600 block">
-                  Total Marks
-                </label>
-                {calculatedExpectedMarks > 0 && calculatedExpectedMarks !== totalMarks && (
-                  <button
-                    type="button"
-                    onClick={() => setTotalMarks(calculatedExpectedMarks)}
-                    className="text-[11px] font-bold text-indigo-600 hover:text-indigo-800 transition-colors flex items-center gap-1 cursor-pointer bg-indigo-50 border border-indigo-200 px-2 py-0.5 rounded-md"
-                    title="Click to sync total marks to calculated value"
-                  >
-                    <i className="ti ti-refresh text-[10px]"></i> Auto-calc: {calculatedExpectedMarks}
-                  </button>
-                )}
-              </div>
-              <div className="relative">
-                <i className="ti ti-target absolute left-3.5 top-1/2 -translate-y-1/2 text-slate-400 text-lg"></i>
-                <input
-                  type="number"
-                  value={totalMarks}
-                  onChange={(e) => setTotalMarks(Number(e.target.value))}
-                  className="w-full pl-10 pr-4 py-3 bg-slate-50 border border-slate-200 rounded-xl text-sm font-bold text-slate-700 outline-none focus:border-blue-400 transition-all"
-                />
-              </div>
-            </div>
-          </div>
-
-          <div className="grid grid-cols-1 sm:grid-cols-2 gap-4 mb-4">
-            <div>
-              <label className="text-[12px] font-bold text-slate-600 mb-1.5 block">
-                Negative Marking
-              </label>
-              <div className="relative">
-                <i className="ti ti-minus absolute left-3.5 top-1/2 -translate-y-1/2 text-rose-500 text-lg"></i>
-                <input
-                  type="number"
-                  step="0.25"
-                  min="0"
-                  value={Math.abs(negMarking)}
-                  onChange={(e) =>
-                    setNegMarking(Math.abs(Number(e.target.value)))
-                  }
-                  placeholder="0.25"
-                  className="w-full pl-10 pr-4 py-3 bg-rose-50/50 border border-slate-200 rounded-xl text-sm font-bold text-rose-700 outline-none focus:border-rose-400 transition-all"
-                />
-              </div>
-            </div>
-            <div>
-              <label className="text-[12px] font-bold text-slate-600 mb-1.5 block">
-                Expiry Date & Time
-              </label>
-              <input
-                type="datetime-local"
-                value={expiryDate}
-                onChange={(e) => setExpiryDate(e.target.value)}
-                className="w-full px-4 py-3 bg-slate-50 border border-slate-200 rounded-xl text-sm font-semibold text-slate-700 outline-none focus:border-blue-400 transition-all"
-              />
-            </div>
-          </div>
-
-          <div className="mt-auto">
-            <label className="text-[12px] font-bold text-slate-600 mb-1.5 block">
-              Test Access / Visibility
-            </label>
-            <div className="relative">
-              <select
-                value={access}
-                onChange={(e) => setAccess(e.target.value)}
-                className="w-full px-4 py-3 bg-slate-50 border border-slate-200 rounded-xl text-sm font-bold text-slate-700 outline-none focus:border-blue-400 transition-all appearance-none cursor-pointer"
-              >
-                <option value="code">Private (Requires Test Code)</option>
-                <option value="public">Public (Visible on Home Board)</option>
-              </select>
-              <i className="ti ti-chevron-down absolute right-4 top-1/2 -translate-y-1/2 text-slate-400 pointer-events-none"></i>
-            </div>
-          </div>
-        </div>
-
-        {/* Security & Features Card */}
-        <div className="bg-white p-5 sm:p-6 rounded-2xl border border-slate-200 shadow-[0_4px_20px_rgb(0,0,0,0.03)] flex flex-col">
-          <h3 className="text-[13px] font-extrabold text-slate-800 uppercase tracking-widest mb-5 flex items-center gap-2">
-            <i className="ti ti-shield-lock text-emerald-500 text-lg"></i>{" "}
-            Security & Experience
-          </h3>
-
-          <div className="grid grid-cols-1 sm:grid-cols-2 gap-4 mb-5">
-            <div>
-              <label className="text-[12px] font-bold text-slate-600 mb-1.5 block">
-                Result Visibility
-              </label>
-              <div className="relative">
-                <select
-                  value={resultVis}
-                  onChange={(e) => {
-                    setResultVis(e.target.value);
-                    if (e.target.value !== "scheduled")
-                      setResultPublishTime("");
-                  }}
-                  className="w-full px-4 py-2.5 bg-slate-50 border border-slate-200 rounded-xl text-[13px] font-bold text-slate-700 outline-none focus:border-blue-400 transition-all appearance-none cursor-pointer"
-                >
-                  <option value="instant">Instant Auto-grade</option>
-                  <option value="manual">Manual Release</option>
-                  <option value="scheduled">Scheduled (Auto-Publish)</option>
-                </select>
-                <i className="ti ti-chevron-down absolute right-3 top-1/2 -translate-y-1/2 text-slate-400 pointer-events-none"></i>
-              </div>
-            </div>
-
-            {/* 🔥 SCHEDULED TIME INPUT (Sirf tab dikhega jab Scheduled select hoga) */}
-            {resultVis === "scheduled" ? (
-              <div className="animate-[fadeIn_0.3s_ease]">
-                <label className="text-[12px] font-bold text-slate-600 mb-1.5 flex items-center gap-1">
-                  <i className="ti ti-clock-play text-blue-500"></i> Publish
-                  Date & Time
-                </label>
-                <input
-                  type="datetime-local"
-                  value={resultPublishTime}
-                  onChange={(e) => setResultPublishTime(e.target.value)}
-                  className="w-full px-4 py-2 bg-blue-50/50 border border-blue-200 rounded-xl text-[13px] font-semibold text-blue-800 outline-none focus:border-blue-400 focus:ring-2 focus:ring-blue-100 transition-all"
-                />
-              </div>
-            ) : (
-              <div>
-                <label className="text-[12px] font-bold text-slate-600 mb-1.5 block">
-                  Score Breakdown
-                </label>
-                <div className="relative">
-                  <select
-                    value={scoreVis}
-                    onChange={(e) => setScoreVis(e.target.value)}
-                    className="w-full px-4 py-2.5 bg-slate-50 border border-slate-200 rounded-xl text-[13px] font-bold text-slate-700 outline-none focus:border-blue-400 transition-all appearance-none cursor-pointer"
-                  >
-                    <option value="show">Detailed Analytics</option>
-                    <option value="hide">Basic Score Only</option>
-                  </select>
-                  <i className="ti ti-chevron-down absolute right-3 top-1/2 -translate-y-1/2 text-slate-400 pointer-events-none"></i>
-                </div>
-              </div>
-            )}
-          </div>
-
-          {/* Agar Scheduled select kiya hai toh Score Breakdown neeche dikhao taaki layout kharab na ho */}
-          {resultVis === "scheduled" && (
-            <div className="mb-5 animate-[fadeIn_0.3s_ease]">
-              <label className="text-[12px] font-bold text-slate-600 mb-1.5 block">
-                Score Breakdown
-              </label>
-              <div className="relative">
-                <select
-                  value={scoreVis}
-                  onChange={(e) => setScoreVis(e.target.value)}
-                  className="w-full px-4 py-2.5 bg-slate-50 border border-slate-200 rounded-xl text-[13px] font-bold text-slate-700 outline-none focus:border-blue-400 transition-all appearance-none cursor-pointer"
-                >
-                  <option value="show">Detailed Analytics</option>
-                  <option value="hide">Basic Score Only</option>
-                </select>
-                <i className="ti ti-chevron-down absolute right-3 top-1/2 -translate-y-1/2 text-slate-400 pointer-events-none"></i>
-              </div>
-            </div>
           )}
 
-          <div className="flex-1 overflow-y-auto pr-1 sm:pr-2 custom-scrollbar flex flex-col gap-2 max-h-[300px]">
-            {/* Toggles */}
-            {[
-              {
-                label: "Allow Answer Changes",
-                desc: "Students can edit marked answers",
-                state: allowChange,
-                set: setAllowChange,
-              },
-              {
-                label: "Show Question Palette",
-                desc: "Display navigation map during exam",
-                state: showPalette,
-                set: setShowPalette,
-              },
-              {
-                label: "Free Navigation",
-                desc: "Allow jumping between questions",
-                state: allowNav,
-                set: setAllowNav,
-              },
-              {
-                label: "Shuffle Questions",
-                desc: "Randomize order for each student",
-                state: randomOrder,
-                set: setRandomOrder,
-              },
-              {
-                label: "Shuffle Options",
-                desc: "Randomize A/B/C/D order",
-                state: shuffleOpts,
-                set: setShuffleOpts,
-              },
-            ].map((item, idx) => (
-              <div
-                key={idx}
-                className="flex items-center justify-between p-3 bg-slate-50 border border-slate-100 rounded-xl"
-              >
-                <div>
-                  <div className="font-bold text-[13px] text-slate-800">
-                    {item.label}
-                  </div>
-                  <div className="text-[11px] font-medium text-slate-500">
-                    {item.desc}
-                  </div>
-                </div>
-                <div
-                  className={`w-10 h-5 sm:w-11 sm:h-6 rounded-full cursor-pointer relative transition-colors duration-300 shrink-0 border border-black/5 ${item.state ? "bg-blue-600" : "bg-slate-300"}`}
-                  onClick={() => item.set(!item.state)}
-                >
-                  <div
-                    className={`absolute top-[2px] w-4 h-4 sm:w-5 sm:h-5 bg-white rounded-full shadow-sm transition-transform duration-300 ${item.state ? "translate-x-5" : "translate-x-0.5"}`}
-                  ></div>
-                </div>
-              </div>
-            ))}
+          {activeTab === "settings" && (
+            <ExamSettings
+              title={title}
+              setTitle={setTitle}
+              subject={subject}
+              setSubject={setSubject}
+              sections={sections}
+              setSections={setSections}
+              parsedSectionsArray={parsedSectionsArray}
+              duration={duration}
+              setDuration={setDuration}
+              autoSyncMarks={autoSyncMarks}
+              setAutoSyncMarks={setAutoSyncMarks}
+              totalMarks={totalMarks}
+              setTotalMarks={setTotalMarks}
+              calculatedExpectedMarks={calculatedExpectedMarks}
+              negMarking={negMarking}
+              setNegMarking={setNegMarking}
+              expiryDate={expiryDate}
+              setExpiryDate={setExpiryDate}
+              sectionRules={sectionRules}
+              setSectionRules={setSectionRules}
+              allowNav={allowNav}
+              setAllowNav={setAllowNav}
+              allowChange={allowChange}
+              setAllowChange={setAllowChange}
+              showPalette={showPalette}
+              setShowPalette={setShowPalette}
+              randomOrder={randomOrder}
+              setRandomOrder={setRandomOrder}
+              shuffleOpts={shuffleOpts}
+              setShuffleOpts={setShuffleOpts}
+              antiCheat={antiCheat}
+              setAntiCheat={setAntiCheat}
+              fullScreenMode={fullScreenMode}
+              setFullScreenMode={setFullScreenMode}
+              access={access}
+              setAccess={setAccess}
+              resultVis={resultVis}
+              setResultVis={setResultVis}
+              resultPublishTime={resultPublishTime}
+              setResultPublishTime={setResultPublishTime}
+              scoreVis={scoreVis}
+              setScoreVis={setScoreVis}
+            />
+          )}
 
-            {/* Danger Toggles */}
-            {[
-              {
-                label: "Anti-Cheat Engine",
-                desc: "Block tab switching and copy-paste",
-                state: antiCheat,
-                set: setAntiCheat,
-              },
-              {
-                label: "Enforce Full-Screen",
-                desc: "Warn if full-screen is exited",
-                state: fullScreenMode,
-                set: setFullScreenMode,
-              },
-            ].map((item, idx) => (
-              <div
-                key={idx}
-                className="flex items-center justify-between p-3 bg-rose-50/50 border border-rose-100 rounded-xl"
-              >
-                <div>
-                  <div className="font-bold text-[13px] text-rose-700">
-                    <i className="ti ti-shield-half-filled"></i> {item.label}
-                  </div>
-                  <div className="text-[11px] font-medium text-rose-600/70">
-                    {item.desc}
-                  </div>
-                </div>
-                <div
-                  className={`w-10 h-5 sm:w-11 sm:h-6 rounded-full cursor-pointer relative transition-colors duration-300 shrink-0 border border-black/5 ${item.state ? "bg-rose-500" : "bg-slate-300"}`}
-                  onClick={() => item.set(!item.state)}
-                >
-                  <div
-                    className={`absolute top-[2px] w-4 h-4 sm:w-5 sm:h-5 bg-white rounded-full shadow-sm transition-transform duration-300 ${item.state ? "translate-x-5" : "translate-x-0.5"}`}
-                  ></div>
-                </div>
-              </div>
-            ))}
-          </div>
-        </div>
+          {activeTab === "preview" && (
+            <StudentPreview
+              title={title}
+              qList={qList}
+              curQ={curQ}
+              activeQIndex={activeQIndex}
+              setActiveQIndex={setActiveQIndex}
+              negMarking={negMarking}
+              simPaletteOpen={simPaletteOpen}
+              setSimPaletteOpen={setSimPaletteOpen}
+              simAnswers={simAnswers}
+              setSimAnswers={setSimAnswers}
+              simMarkedForReview={simMarkedForReview}
+              setSimMarkedForReview={setSimMarkedForReview}
+              showToast={showToast}
+            />
+          )}
+
+          {activeTab === "json" && (
+            <JsonStudioTab
+              jsonEditorText={jsonEditorText}
+              setJsonEditorText={setJsonEditorText}
+              jsonDirty={jsonDirty}
+              setJsonDirty={setJsonDirty}
+              jsonImportMode={jsonImportMode}
+              setJsonImportMode={setJsonImportMode}
+              syncJsonFromEditor={syncJsonFromEditor}
+              smartJsonErrors={smartJsonErrors}
+              setSmartJsonErrors={setSmartJsonErrors}
+              detailedJsonDiagnostics={detailedJsonDiagnostics}
+              setDetailedJsonDiagnostics={setDetailedJsonDiagnostics}
+              smartJsonSuccessMsg={smartJsonSuccessMsg}
+              jsonMobileView={jsonMobileView}
+              setJsonMobileView={setJsonMobileView}
+              handleAutoRepair={handleAutoRepair}
+              handleFileUpload={handleFileUpload}
+              downloadTemplate={downloadTemplate}
+              handleSmartImport={handleSmartImport}
+              openGuideModal={openGuideModal}
+              onBackToEditor={() => setActiveTab("editor")}
+            />
+          )}
+        </main>
       </div>
 
-      {/* JEE STYLE OPTIONAL QUESTIONS SECTION */}
-      {parsedSectionsArray.length > 0 && (
-        <div className="bg-white p-5 sm:p-6 rounded-2xl border border-indigo-100 shadow-sm mb-8 relative overflow-hidden">
-          <div className="absolute top-0 right-0 w-48 h-48 bg-indigo-500/10 rounded-full blur-3xl pointer-events-none -translate-y-1/2 translate-x-1/4"></div>
-
-          <h3 className="text-[13px] font-extrabold text-indigo-900 uppercase tracking-widest mb-2 flex items-center gap-2 relative z-10">
-            <i className="ti ti-list-check text-indigo-500 text-lg"></i>{" "}
-            Optional Questions
-          </h3>
-          <p className="text-[12px] font-semibold text-slate-500 mb-5 leading-relaxed relative z-10 max-w-3xl">
-            Define the maximum number of questions a student needs to attempt in
-            each section (e.g. Attempt any 5 out of 10). Leave empty if all
-            questions are mandatory.
-          </p>
-
-          <div className="grid grid-cols-1 sm:grid-cols-2 md:grid-cols-3 gap-4 relative z-10">
-            {parsedSectionsArray.map((sec) => (
-              <div
-                key={sec}
-                className="flex items-center justify-between p-3.5 bg-indigo-50/50 border border-indigo-100 rounded-xl"
-              >
-                <span className="text-[13px] font-bold text-indigo-900 truncate pr-2">
-                  <i className="ti ti-folder text-indigo-400 mr-1"></i> {sec}
-                </span>
-                <div className="flex items-center gap-2 shrink-0">
-                  <span className="text-[10px] font-extrabold text-slate-500 uppercase">
-                    Attempt Any:
-                  </span>
-                  <input
-                    type="number"
-                    min="1"
-                    placeholder="All"
-                    value={sectionRules[sec] || ""}
-                    onChange={(e) =>
-                      setSectionRules({
-                        ...sectionRules,
-                        [sec]: e.target.value,
-                      })
-                    }
-                    className="w-14 p-1.5 text-center bg-white border border-indigo-200 rounded-lg text-[13px] font-black text-indigo-700 outline-none focus:border-indigo-500 focus:ring-2 focus:ring-indigo-200 transition-all shadow-sm placeholder:font-semibold placeholder:text-slate-400"
-                  />
-                </div>
-              </div>
-            ))}
-          </div>
-        </div>
-      )}
-
-      {/*   QUESTIONS HEADER   */}
-      <div className="flex items-center justify-between mb-5 bg-slate-900 p-4 rounded-2xl shadow-lg border border-slate-800">
-        <h3 className="text-[15px] sm:text-[18px] font-black text-white flex items-center gap-2 m-0">
-          <i className="ti ti-list-numbers text-blue-400"></i> Questions Builder
-        </h3>
-        <span className="bg-blue-500/20 border border-blue-500/30 text-blue-300 font-black text-xs px-3 py-1.5 rounded-lg tracking-widest uppercase">
-          {qList.length} Added
-        </span>
-      </div>
-
-      {/*   PREMIUM QUESTION CARDS (Ultra-Compact Split Grid)   */}
-      <div className="flex flex-col gap-6">
-        {qList.map((q, i) => (
-          <div
-            key={q.id}
-            className="bg-white rounded-2xl border border-slate-200 shadow-sm overflow-hidden transition-all hover:border-blue-300 hover:shadow-md group"
+      {/* Mobile Bottom Quick-Action Bar (Editor tab only so Settings/JSON stay unobstructed) */}
+      {activeTab === "editor" && (
+        <div className="fixed bottom-0 inset-x-0 z-[80] lg:hidden bg-white/95 backdrop-blur-md border-t border-slate-200 px-3 py-2 flex items-center justify-between gap-2 shadow-lg">
+          <button
+            type="button"
+            onClick={() => setActiveQIndex((p) => Math.max(0, p - 1))}
+            disabled={activeQIndex === 0}
+            className="px-3.5 py-2.5 bg-slate-100 hover:bg-slate-200 text-slate-700 font-bold text-xs rounded-xl disabled:opacity-30 transition-all flex items-center gap-1"
           >
-            {/* Super Compact Header */}
-            <div className="bg-slate-50 px-4 py-3 border-b border-slate-100 flex flex-wrap sm:flex-nowrap items-center justify-between gap-3">
-              <div className="flex items-center gap-2.5 w-full sm:w-auto overflow-x-auto custom-scrollbar pb-1 sm:pb-0">
-                <div className="w-8 h-8 bg-gradient-to-br from-blue-600 to-indigo-600 text-white rounded-lg flex items-center justify-center font-black text-sm shrink-0 shadow-sm">
-                  {i + 1}
-                </div>
+            <i className="ti ti-chevron-left"></i> Prev
+          </button>
 
-                <select
-                  value={q.type}
-                  onChange={(e) => updateQ(i, "type", e.target.value)}
-                  className="bg-white border border-slate-200 text-slate-700 font-bold text-[12px] rounded-lg px-3 py-1.5 outline-none focus:border-blue-400 shadow-sm cursor-pointer shrink-0"
-                >
-                  <option value="mcq">Single Correct (MCQ)</option>
-                  <option value="msq">Multi Correct (MSQ)</option>
-                  <option value="integer">Integer Type</option>
-                  <option value="subjective">Subjective</option>
-                </select>
-
-                {parsedSectionsArray.length > 0 && (
-                  <select
-                    value={q.section || ""}
-                    onChange={(e) => updateQ(i, "section", e.target.value)}
-                    className="bg-indigo-50 border border-indigo-200 text-indigo-700 font-bold text-[12px] rounded-lg px-3 py-1.5 outline-none focus:border-indigo-400 shadow-sm cursor-pointer shrink-0"
-                  >
-                    <option value="">-- No Section --</option>
-                    {parsedSectionsArray.map((s) => (
-                      <option key={s} value={s}>
-                        {s}
-                      </option>
-                    ))}
-                  </select>
-                )}
-              </div>
-
-              <div className="flex items-center gap-3 shrink-0 ml-auto sm:ml-0">
-                {/*   MARKS BOX FIX: Fixed width and removed native arrows */}
-                <div className="flex items-center bg-white border border-slate-200 rounded-lg overflow-hidden shadow-sm">
-                  <span className="bg-slate-50 text-[10px] font-extrabold text-slate-500 uppercase tracking-widest px-2.5 py-1.5 border-r border-slate-200">
-                    Marks
-                  </span>
-                  <input
-                    type="number"
-                    value={q.marks}
-                    onChange={(e) =>
-                      updateQ(i, "marks", Number(e.target.value))
-                    }
-                    className="w-14 text-center py-1 text-[14px] font-black text-slate-800 outline-none"
-                    style={{
-                      WebkitAppearance: "none",
-                      MozAppearance: "textfield",
-                    }}
-                  />
-                </div>
-                <button
-                  className="w-8 h-8 rounded-lg bg-rose-50 text-rose-500 hover:bg-rose-500 hover:text-white border border-rose-100 transition-all flex items-center justify-center shrink-0"
-                  onClick={() => rmQ(i)}
-                  title="Delete Question"
-                >
-                  <i className="ti ti-trash text-base"></i>
-                </button>
-              </div>
-            </div>
-
-            {/* Main Body (Grid Layout to save 50% vertical space on Laptops) */}
-            <div className="p-4 grid grid-cols-1 lg:grid-cols-2 gap-5 lg:gap-6">
-              {/* COLUMN 1: Question Text & Figure Engine */}
-              <div className="flex flex-col gap-4">
-                <div>
-                  <label className="text-[11px] font-extrabold text-slate-500 uppercase tracking-widest mb-1.5 block">
-                    Question Text
-                  </label>
-                  <textarea
-                    value={q.text}
-                    onChange={(e) => updateQ(i, "text", e.target.value)}
-                    placeholder="Type your question here (MathJax $...$ supported)..."
-                    className="w-full p-3 bg-slate-50/50 border border-slate-200 rounded-xl text-[13px] font-medium text-slate-800 outline-none focus:border-blue-400 focus:bg-white transition-all min-h-[80px] resize-y custom-scrollbar"
-                  />
-                </div>
-
-                {/* Compact Figure Engine */}
-                <div className="p-3 bg-slate-50 border border-slate-200 rounded-xl">
-                  <div className="flex items-center justify-between gap-3 mb-3">
-                    <label className="text-[12px] font-extrabold text-slate-700 flex items-center gap-1.5 m-0">
-                      <i className="ti ti-vector text-indigo-500 text-base"></i>{" "}
-                      Figure / Diagram
-                    </label>
-                    <select
-                      value={q.figureType || "none"}
-                      onChange={(e) => {
-                        updateQ(i, "figureType", e.target.value);
-                        updateQ(i, "figureData", "");
-                      }}
-                      className="bg-white border border-slate-200 text-slate-700 font-bold text-[11px] rounded-md px-2 py-1 outline-none focus:border-indigo-400 shadow-sm cursor-pointer"
-                    >
-                      <option value="none">No Figure</option>
-                      <option value="image">Local Image</option>
-                      <option value="url">Web URL</option>
-                      <option value="svg">Raw SVG (AI Code)</option>
-                      <option value="smiles">Chemistry (SMILES)</option>
-                      <option value="tikz">Math (TikZ)</option>
-                    </select>
-                  </div>
-
-                  {q.figureType === "image" && (
-                    <div className="p-3 bg-white border border-dashed border-slate-300 rounded-lg text-center">
-                      <label className="cursor-pointer bg-indigo-50 text-indigo-700 hover:bg-indigo-100 border border-indigo-200 px-3 py-1.5 rounded-md text-[11px] font-bold inline-flex items-center gap-1.5 transition-colors">
-                        <i className="ti ti-upload text-base"></i> Upload
-                        Diagram
-                        <input
-                          type="file"
-                          accept="image/*"
-                          className="hidden"
-                          onChange={(e) => handleImageUpload(e, i)}
-                        />
-                      </label>
-                      {q.figureData && (
-                        <div className="mt-3 flex justify-center">
-                          <img
-                            src={q.figureData}
-                            alt="Preview"
-                            className="max-w-full max-h-[120px] rounded border border-slate-200 shadow-sm object-contain"
-                          />
-                        </div>
-                      )}
-                    </div>
-                  )}
-                  {q.figureType === "url" && (
-                    <input
-                      type="text"
-                      value={q.figureData || ""}
-                      onChange={(e) => updateQ(i, "figureData", e.target.value)}
-                      placeholder="Paste image link (https://...)"
-                      className="w-full px-3 py-2 bg-white border border-slate-200 rounded-lg text-xs outline-none focus:border-indigo-400 transition-colors"
-                    />
-                  )}
-
-                  {q.figureType === "svg" && (
-                    <div className="flex flex-col gap-2">
-                      <textarea
-                        value={q.figureData || ""}
-                        onChange={(e) =>
-                          updateQ(i, "figureData", e.target.value)
-                        }
-                        placeholder="<svg viewBox='0 0 200 100'> ... </svg>"
-                        className="w-full p-2.5 bg-slate-900 text-blue-300 border border-slate-800 rounded-lg text-[10px] font-mono outline-none focus:border-blue-500 transition-colors min-h-[60px] custom-scrollbar"
-                      />
-                      {q.figureData && (
-                        <div
-                          className="p-3 bg-white border border-slate-200 rounded-lg flex justify-center shadow-inner overflow-hidden max-w-full"
-                          dangerouslySetInnerHTML={{
-                            __html: sanitizeSvg(q.figureData),
-                          }}
-                        ></div>
-                      )}
-                    </div>
-                  )}
-
-                  {q.figureType === "smiles" && (
-                    <input
-                      type="text"
-                      value={q.figureData || ""}
-                      onChange={(e) => updateQ(i, "figureData", e.target.value)}
-                      placeholder="e.g. c1ccccc1"
-                      className="w-full px-3 py-2 bg-white border border-indigo-200 rounded-lg text-xs font-mono outline-none focus:border-indigo-400 transition-colors"
-                    />
-                  )}
-
-                  {/*   SMART TIKZ ENGINE WITH LIVE PREVIEW   */}
-                  {q.figureType === "tikz" && (
-                    <div className="flex flex-col gap-2">
-                      <textarea
-                        value={q.figureData || ""}
-                        onChange={(e) =>
-                          updateQ(i, "figureData", e.target.value)
-                        }
-                        placeholder="\begin{tikzpicture} ... \end{tikzpicture}"
-                        className="w-full p-3 bg-slate-900 text-emerald-400 border border-slate-800 rounded-lg text-[11px] font-mono outline-none focus:border-emerald-500 transition-colors min-h-[80px] custom-scrollbar"
-                      />
-                      {q.figureData && (
-                        <div className="mt-1 flex justify-center bg-white p-2 rounded-lg border border-slate-200 shadow-inner max-w-full overflow-x-auto hide-scroll">
-                          <img
-                            src={`https://i.upmath.me/svg/${encodeURIComponent(
-                              q.figureData.includes("\\begin{tikzpicture}")
-                                ? q.figureData
-                                : "\\begin{tikzpicture}\n" +
-                                    q.figureData +
-                                    "\n\\end{tikzpicture}",
-                            )}`}
-                            alt="TikZ Preview"
-                            className="max-h-[150px] object-contain"
-                            onError={(e) => {
-                              e.target.onerror = null;
-                              e.target.src =
-                                "https://via.placeholder.com/400x150/f8fafc/ef4444?text=TikZ+Syntax+Error";
-                            }}
-                          />
-                        </div>
-                      )}
-                    </div>
-                  )}
-                </div>
-              </div>
-
-              {/* COLUMN 2: Options, Logic & Keys */}
-              <div className="flex flex-col gap-4">
-                {/* Options Array */}
-                {(q.type === "mcq" || q.type === "msq") && (
-                  <div>
-                    <label className="text-[11px] font-extrabold text-slate-500 uppercase tracking-widest mb-2 block">
-                      Options &mdash;{" "}
-                      <span
-                        className={
-                          q.type === "mcq" ? "text-blue-500" : "text-indigo-500"
-                        }
-                      >
-                        {q.type === "mcq"
-                          ? "Select correct one"
-                          : "Check all correct"}
-                      </span>
-                    </label>
-                    <div className="flex flex-col gap-2">
-                      {q.options.map((opt, j) => (
-                        <div
-                          key={j}
-                          className={`flex items-center gap-2 p-1.5 pr-3 rounded-lg border transition-all ${q.correct.includes(j) ? "bg-emerald-50 border-emerald-300 shadow-sm" : "bg-white border-slate-200 hover:border-blue-300"}`}
-                        >
-                          <div className="shrink-0 pl-1.5">
-                            {q.type === "mcq" ? (
-                              <input
-                                type="radio"
-                                name={`cr_${q.id}`}
-                                checked={q.correct.includes(j)}
-                                onChange={() => setCorrectMCQ(i, j)}
-                                className="w-4 h-4 accent-emerald-600 cursor-pointer"
-                              />
-                            ) : (
-                              <input
-                                type="checkbox"
-                                checked={q.correct.includes(j)}
-                                onChange={(e) =>
-                                  toggleCorrectMSQ(i, j, e.target.checked)
-                                }
-                                className="w-4 h-4 accent-emerald-600 rounded cursor-pointer"
-                              />
-                            )}
-                          </div>
-                          <div
-                            className={`w-6 h-6 rounded flex items-center justify-center text-[11px] font-black shrink-0 ${q.correct.includes(j) ? "bg-emerald-200 text-emerald-800" : "bg-slate-100 text-slate-500"}`}
-                          >
-                            {String.fromCharCode(65 + j)}
-                          </div>
-                          <input
-                            type="text"
-                            value={opt}
-                            onChange={(e) => updateOption(i, j, e.target.value)}
-                            placeholder="Type option..."
-                            className="flex-1 bg-transparent border-none text-[13px] font-medium text-slate-700 outline-none"
-                          />
-                        </div>
-                      ))}
-                    </div>
-                    <button
-                      className="mt-2.5 px-3 py-1.5 bg-slate-50 hover:bg-slate-100 border border-slate-200 text-slate-600 font-bold text-[11px] rounded-md transition-colors flex items-center gap-1.5 w-fit"
-                      onClick={() => addOpt(i)}
-                    >
-                      <i className="ti ti-plus"></i> Add Option
-                    </button>
-                  </div>
-                )}
-
-                {q.type === "integer" && (
-                  <div className="bg-emerald-50/50 border border-emerald-100 p-3 rounded-xl">
-                    <label className="text-[11px] font-extrabold text-emerald-700 uppercase tracking-widest mb-1.5 block">
-                      Correct Integer Answer
-                    </label>
-                    <input
-                      type="number"
-                      value={q.correctInt !== null ? q.correctInt : ""}
-                      onChange={(e) =>
-                        updateQ(
-                          i,
-                          "correctInt",
-                          e.target.value === "" ? null : Number(e.target.value),
-                        )
-                      }
-                      className="w-28 px-3 py-2 bg-white border border-emerald-200 rounded-lg text-base font-black text-emerald-700 outline-none focus:border-emerald-500 focus:ring-4 focus:ring-emerald-100 transition-all text-center"
-                      style={{
-                        WebkitAppearance: "none",
-                        MozAppearance: "textfield",
-                      }}
-                      placeholder="e.g. 42"
-                    />
-                  </div>
-                )}
-
-                {q.type === "subjective" && (
-                  <div className="bg-amber-50/50 border border-amber-100 p-3 rounded-xl">
-                    <label className="text-[11px] font-extrabold text-amber-700 uppercase tracking-widest mb-1.5 block">
-                      Model Answer (Reference)
-                    </label>
-                    <textarea
-                      value={q.modelAnswer || ""}
-                      onChange={(e) =>
-                        updateQ(i, "modelAnswer", e.target.value)
-                      }
-                      placeholder="Write key points for evaluation..."
-                      className="w-full p-2.5 bg-white border border-amber-200 rounded-lg text-[13px] font-medium text-amber-900 outline-none focus:border-amber-400 transition-all min-h-[60px] resize-y custom-scrollbar"
-                    />
-                  </div>
-                )}
-
-                {/* Explanation */}
-                <div className="mt-auto pt-4 border-t border-slate-100">
-                  <label className="text-[11px] font-extrabold text-slate-500 uppercase tracking-widest mb-1.5 flex items-center gap-1.5">
-                    <i className="ti ti-bulb text-amber-500 text-base"></i>{" "}
-                    Solution / Logic
-                  </label>
-                  <textarea
-                    value={q.explanation || ""}
-                    onChange={(e) => updateQ(i, "explanation", e.target.value)}
-                    placeholder="Formula or step-by-step logic..."
-                    className="w-full p-3 bg-slate-50 border border-slate-200 rounded-xl text-[13px] font-medium text-slate-700 outline-none focus:border-blue-400 transition-all min-h-[60px] resize-y custom-scrollbar"
-                  />
-                </div>
-              </div>
-            </div>
-
-            {/* Quick Add Button underneath the card */}
-            <button
-              className="w-full py-2 bg-slate-50/50 border-t border-slate-100 hover:bg-blue-50 text-slate-400 hover:text-blue-600 font-bold text-[11px] uppercase tracking-widest transition-all flex items-center justify-center gap-1.5"
-              onClick={() => addQ(i)}
-            >
-              <i className="ti ti-row-insert-bottom text-sm"></i> Insert
-              Question Below
-            </button>
-          </div>
-        ))}
-      </div>
-
-      {/* Append at Bottom */}
-      <div className="text-center mt-6">
-        <button
-          className="px-6 py-3 bg-white border border-dashed border-slate-300 text-slate-600 hover:text-blue-600 hover:border-blue-400 font-black text-sm rounded-xl shadow-[0_2px_8px_rgba(0,0,0,0.02)] hover:shadow-md transition-all active:scale-95 flex items-center justify-center gap-2 mx-auto"
-          onClick={() => addQ()}
-        >
-          <i className="ti ti-plus text-lg"></i> Append Question at End
-        </button>
-      </div>
-
-      {/*   PREMIUM SYSTEM MODALS   */}
-
-      {/* Mismatch Modal */}
-      {mismatchModal && (
-        <div
-          className="fixed inset-0 flex items-center justify-center p-4"
-          style={{
-            zIndex: 100000,
-            backdropFilter: "blur(8px)", // PERFECT BLUR
-            background: "rgba(255, 255, 255, 0.2)", //LIGHT TRANSPARENT BACKGROUND (No Black)
-          }}
-        >
-          <div className="bg-white w-full max-w-md rounded-3xl overflow-hidden shadow-2xl p-6 sm:p-8 text-center animate-[popIn_0.3s_ease] border border-slate-100">
-            <div className="w-16 h-16 bg-amber-50 text-amber-500 rounded-full flex items-center justify-center text-3xl mx-auto mb-4 border border-amber-100 shadow-sm">
-              <i className="ti ti-alert-triangle"></i>
-            </div>
-            <h3 className="text-xl font-black text-slate-800 mb-2 tracking-tight">
-              Marks Mismatch Detected!
-            </h3>
-            <p className="text-sm font-semibold text-slate-500 mb-6 leading-relaxed">
-              You entered Total Marks as{" "}
-              <strong className="text-rose-500">{mismatchModal.entered}</strong>
-              , but the questions sum up to{" "}
-              <strong className="text-blue-600">{mismatchModal.actual}</strong>.
-              <br />
-              <br />
-              Should we automatically update the total to{" "}
-              <strong>{mismatchModal.actual}</strong> and publish?
-            </p>
-            <div className="flex gap-3">
-              <button
-                className="flex-1 py-3 bg-slate-100 hover:bg-slate-200 text-slate-700 font-bold text-sm rounded-xl transition-colors active:scale-95"
-                onClick={() => setMismatchModal(null)}
-                disabled={isProcessingSave}
-              >
-                Cancel & Edit
-              </button>
-              <button
-                className="flex-1 py-3 bg-amber-500 hover:bg-amber-600 text-white font-bold text-sm rounded-xl shadow-lg shadow-amber-500/30 transition-all active:scale-95 flex items-center justify-center gap-2 disabled:opacity-70 disabled:cursor-not-allowed"
-                onClick={() => proceedWithSave(mismatchModal.actual)}
-                disabled={isProcessingSave}
-              >
-                {/* 🔥 THE SPINNER FIX FOR MODAL */}
-                {isProcessingSave ? (
-                  <>
-                    <i className="ti ti-loader animate-spin text-lg"></i>
-                    Updating...
-                  </>
-                ) : (
-                  <>Yes, Auto-Update</>
-                )}
-              </button>
-            </div>
-          </div>
-        </div>
-      )}
-
-      {/* Sys Alert Modal Example */}
-      {sysAlert && (
-        <div
-          className="fixed inset-0 flex items-center justify-center p-4"
-          style={{
-            zIndex: 100000,
-            backdropFilter: "blur(8px)", //PERFECT BLUR
-            background: "rgba(255, 255, 255, 0.2)", //LIGHT TRANSPARENT BACKGROUND (No Black)
-          }}
-        >
-          {/* Modal Content inside ... */}
-          <div className="bg-white w-full max-w-sm rounded-3xl overflow-hidden shadow-2xl p-6 sm:p-8 text-center animate-[popIn_0.3s_ease]">
-            <div
-              className={`w-16 h-16 rounded-full flex items-center justify-center text-3xl mx-auto mb-4 shadow-sm ${sysAlert.type === "success" ? "bg-emerald-50 text-emerald-500 border border-emerald-100" : sysAlert.type === "error" ? "bg-rose-50 text-rose-500 border border-rose-100" : "bg-amber-50 text-amber-500 border border-amber-100"}`}
-            >
-              <i
-                className={`ti ${sysAlert.type === "success" ? "ti-check" : sysAlert.type === "error" ? "ti-x" : "ti-alert-triangle"}`}
-              ></i>
-            </div>
-            <h3 className="text-xl font-black text-slate-800 mb-2 tracking-tight">
-              {sysAlert.title}
-            </h3>
-            <p className="text-sm font-semibold text-slate-500 mb-6 leading-relaxed">
-              {sysAlert.msg}
-            </p>
-            <button
-              className="w-full py-3.5 bg-blue-600 hover:bg-blue-700 text-white font-bold text-[15px] rounded-xl shadow-md shadow-blue-600/20 transition-all active:scale-95"
-              onClick={() => setSysAlert(null)}
-            >
-              Okay
-            </button>
-          </div>
-        </div>
-      )}
-
-      {/*   THE NEW: LIMIT EXCEEDED MODAL   */}
-      {limitExceededModal && (
-        <div
-          className="fixed inset-0 flex items-center justify-center p-4"
-          style={{
-            zIndex: 100000,
-            backdropFilter: "blur(8px)", // PERFECT BLUR
-            background: "rgba(255, 255, 255, 0.2)", // LIGHT TRANSPARENT BACKGROUND (No Black)
-          }}
-          onClick={() => setLimitExceededModal(false)}
-        >
-          <div
-            className="bg-white w-full max-w-md rounded-3xl overflow-hidden shadow-[0_25px_50px_-12px_rgba(0,0,0,0.4)] text-center animate-[popIn_0.3s_cubic-bezier(0.16,1,0.3,1)] border border-slate-200 flex flex-col"
-            onClick={(e) => e.stopPropagation()}
+          <button
+            type="button"
+            onClick={() => setIsSidebarOpen(true)}
+            className="flex-1 py-2.5 bg-blue-50 hover:bg-blue-100 text-blue-700 font-black text-xs rounded-xl border border-blue-200 transition-all flex items-center justify-center gap-1.5 shadow-2xs"
           >
-            <div className="p-8 pb-6 bg-slate-50 flex flex-col items-center border-b border-slate-100">
-              <div className="w-20 h-20 bg-rose-50 text-rose-500 rounded-full flex items-center justify-center text-4xl mb-4 border border-rose-100 shadow-inner">
-                <i className="ti ti-ban"></i>
-              </div>
-              <h2 className="text-2xl font-black text-slate-800 tracking-tight m-0">
-                Out of Tokens
-              </h2>
-              <p className="text-sm font-semibold text-slate-500 mt-2">
-                You need at least <strong>1 Test Token</strong> to publish this
-                exam. Don't worry, your test is saved as a Draft!
-              </p>
-            </div>
+            <i className="ti ti-layout-grid"></i>
+            <span>
+              Q{qList.length > 0 ? activeQIndex + 1 : 0} of {qList.length}
+            </span>
+          </button>
 
-            <div className="p-6 bg-white flex flex-col gap-3">
-              <button
-                className="w-full py-3.5 bg-[#185FA5] text-white font-bold text-[15px] rounded-xl shadow-md shadow-[#185FA5]/20 hover:-translate-y-0.5 transition-all active:scale-95 flex items-center justify-center gap-2"
-                onClick={() => {
-                  setLimitExceededModal(false);
-                  router.push("/pricing");
-                }}
-              >
-                <i className="ti ti-rocket text-lg"></i> Upgrade Plan Now
-              </button>
-              <button
-                className="w-full py-3.5 bg-slate-100 text-slate-600 font-bold text-[15px] rounded-xl hover:bg-slate-200 transition-colors active:scale-95"
-                onClick={() => setLimitExceededModal(false)}
-              >
-                Keep as Draft & Close
-              </button>
-            </div>
-          </div>
+          <button
+            type="button"
+            onClick={() => {
+              if (activeQIndex < qList.length - 1) {
+                setActiveQIndex((p) => p + 1);
+              } else {
+                addQ("mcq");
+              }
+            }}
+            className="px-3.5 py-2.5 bg-blue-600 hover:bg-blue-700 text-white font-bold text-xs rounded-xl transition-all shadow-xs flex items-center gap-1"
+          >
+            {activeQIndex < qList.length - 1 ? (
+              <>
+                Next <i className="ti ti-chevron-right"></i>
+              </>
+            ) : (
+              <>
+                <i className="ti ti-plus"></i> Add
+              </>
+            )}
+          </button>
         </div>
       )}
 
-      {/* Success Modal */}
-      {successModal && (
-        <div
-          className="modal-bg flex items-center justify-center p-4"
-          style={{
-            zIndex: 100000,
-            backdropFilter: "blur(8px)", // PERFECT BLUR
-            background: "rgba(255, 255, 255, 0.2)", // LIGHT TRANSPARENT BACKGROUND (No Black)
-          }}
-        >
-          <div className="bg-white w-full max-w-md rounded-3xl overflow-hidden shadow-2xl p-8 text-center animate-[popIn_0.3s_ease]">
-            <div className="w-20 h-20 bg-emerald-50 text-emerald-500 rounded-full flex items-center justify-center text-4xl mx-auto mb-5 border-2 border-emerald-100 shadow-sm">
-              <i className="ti ti-check"></i>
-            </div>
-            <h2 className="text-2xl font-black text-slate-800 mb-2 tracking-tight">
-              Test Created Successfully!
-            </h2>
-            <p className="text-sm font-semibold text-slate-500 mb-6">
-              Your test is ready and locked. Share the code below with your
-              students to begin.
-            </p>
+      <StudioModals
+        successModal={successModal}
+        setSuccessModal={setSuccessModal}
+        showToast={showToast}
+        onNavigate={(path) => router.push(path)}
+        preFlightModalOpen={preFlightModalOpen}
+        setPreFlightModalOpen={setPreFlightModalOpen}
+        setHasReviewedSettings={setHasReviewedSettings}
+        setActiveTab={setActiveTab}
+        saveTest={saveTest}
+        title={title}
+        subject={subject}
+        duration={duration}
+        totalMarks={
+          autoSyncMarks ? calculatedExpectedMarks : Number(totalMarks || 0)
+        }
+        calculatedExpectedMarks={calculatedExpectedMarks}
+        autoSyncMarks={autoSyncMarks}
+        onSyncMarks={() => {
+          setAutoSyncMarks(true);
+          setTotalMarks(calculatedExpectedMarks);
+          showToast(`✅ Marks synced to ${calculatedExpectedMarks}`);
+        }}
+        marksBreakdown={marksAnalysis.breakdown}
+        hasOptionalCap={marksAnalysis.hasOptionalCap}
+        negMarking={negMarking}
+        paperSummary={paperSummary}
+        parsedSectionsArray={parsedSectionsArray}
+        sectionRules={sectionRules}
+        access={access}
+        allowNav={allowNav}
+        allowChange={allowChange}
+        showPalette={showPalette}
+        randomOrder={randomOrder}
+        shuffleOpts={shuffleOpts}
+        antiCheat={antiCheat}
+        fullScreenMode={fullScreenMode}
+        resultVis={resultVis}
+        resultPublishTime={resultPublishTime}
+        scoreVis={scoreVis}
+        expiryDate={expiryDate}
+        isOffline={isOffline}
+        isProcessingSave={isProcessingSave}
+        mismatchModal={mismatchModal}
+        setMismatchModal={setMismatchModal}
+        proceedWithSave={proceedWithSave}
+        limitExceededModal={limitExceededModal}
+        setLimitExceededModal={setLimitExceededModal}
+        createGuideModalOpen={createGuideModalOpen}
+        setCreateGuideModalOpen={setCreateGuideModalOpen}
+        guideActiveTab={guideActiveTab}
+        setGuideActiveTab={setGuideActiveTab}
+        onLoadGuideSample={(text) => {
+          setJsonEditorText(text);
+          setJsonDirty(true);
+          setJsonImportMode("append");
+          setSmartJsonErrors([]);
+          setDetailedJsonDiagnostics(null);
+          setActiveTab("json");
+          setCreateGuideModalOpen(false);
+        }}
+        sysAlert={sysAlert}
+        setSysAlert={setSysAlert}
+      />
 
-            <div className="bg-slate-50 border-2 border-dashed border-slate-300 rounded-2xl p-5 mb-6 relative">
-              <div className="text-[11px] font-extrabold text-slate-400 uppercase tracking-widest mb-1">
-                TEST SECURE CODE
-              </div>
-              <div className="text-4xl font-black text-blue-600 tracking-[0.2em] font-mono">
-                {successModal.code}
-              </div>
-              <div
-                className={`text-[11px] font-extrabold mt-3 flex items-center justify-center gap-1 ${successModal.mode.includes("Local") ? "text-amber-600" : "text-emerald-600"}`}
-              >
-                <i
-                  className={`ti ${successModal.mode.includes("Local") ? "ti-device-floppy" : "ti-cloud-check"} text-sm`}
-                ></i>{" "}
-                Saved to {successModal.mode}
-              </div>
-            </div>
-
-            <div className="flex flex-col gap-3">
-              <button
-                className="w-full py-3.5 bg-blue-600 hover:bg-blue-700 text-white font-bold text-[15px] rounded-xl shadow-md shadow-blue-600/20 transition-all active:scale-95 flex items-center justify-center gap-2"
-                onClick={() => {
-                  navigator.clipboard.writeText(successModal.code);
-                  setToastMsg("✅ Code Copied to Clipboard!");
-                  setTimeout(() => setToastMsg(""), 3000);
-                }}
-              >
-                <i className="ti ti-copy text-lg"></i> Copy Secure Code
-              </button>
-              <button
-                className="w-full py-3.5 bg-slate-100 hover:bg-slate-200 text-slate-700 font-bold text-[15px] rounded-xl transition-all active:scale-95 flex items-center justify-center gap-2"
-                onClick={() => {
-                  setSuccessModal(null);
-                  router.push("/tests");
-                }}
-              >
-                <i className="ti ti-list-check text-lg"></i> Go to My Vault
-              </button>
-            </div>
-          </div>
-        </div>
-      )}
-
-      {/*   NAYA: PASTE JSON MODAL   */}
-      {pasteModal && (
-        <div
-          className="modal-bg flex items-center justify-center p-4 sm:p-6"
-          style={{
-            zIndex: 100000,
-            backdropFilter: "blur(8px)", //PERFECT BLUR
-            background: "rgba(255, 255, 255, 0.2)", //LIGHT TRANSPARENT BACKGROUND (No Black)
-          }}
-        >
-          <div className="bg-white w-full max-w-3xl rounded-3xl overflow-hidden shadow-2xl flex flex-col animate-[popIn_0.3s_ease]">
-            <div className="px-6 py-4 border-b border-slate-100 bg-slate-50 flex items-center justify-between shrink-0">
-              <div className="flex items-center gap-3">
-                <div className="w-10 h-10 bg-indigo-100 text-indigo-600 rounded-xl flex items-center justify-center text-xl shadow-inner border border-indigo-200">
-                  <i className="ti ti-clipboard"></i>
-                </div>
-                <div>
-                  <h3 className="text-[18px] font-black text-slate-800 m-0 leading-none tracking-tight">
-                    Paste JSON Data
-                  </h3>
-                  <p className="text-[11px] font-bold text-slate-500 uppercase tracking-widest mt-1">
-                    Paste your Universal Template JSON here
-                  </p>
-                </div>
-              </div>
-              <button
-                className="w-8 h-8 rounded-full bg-slate-200 text-slate-500 hover:bg-slate-300 transition-colors"
-                onClick={() => setPasteModal(false)}
-              >
-                <i className="ti ti-x text-lg"></i>
-              </button>
-            </div>
-
-            <div className="p-4 sm:p-5 flex flex-col bg-[#0d1117] h-[50vh]">
-              <textarea
-                value={pasteText}
-                onChange={(e) => setPasteText(e.target.value)}
-                placeholder={`
-                        [
-                           {
-                            "type": "mcq | msq | integer | subjective",
-                             "section": "Physics (Optional)",
-                              "marks": 4,
-                              "text": "Your question text here...",
-                              "figureType": "none | url | svg | smiles | tikz",
-                              "figureData": "Leave empty or paste code/url here",
-                              "options": ["Opt A", "Opt B", "Opt C", "Opt D"],
-                              "correct": [0],
-                              "correctInt": null
-                             }
-                          ]`}
-                spellCheck="false"
-                className="w-full flex-1 bg-transparent text-[#e6edf3] font-mono text-[13px] outline-none resize-none custom-scrollbar leading-relaxed"
-              />
-            </div>
-
-            <div className="p-4 sm:p-5 bg-white border-t border-slate-200 flex justify-end gap-3 shrink-0">
-              <button
-                className="px-6 py-2.5 bg-slate-100 hover:bg-slate-200 text-slate-700 font-bold text-sm rounded-xl transition-colors active:scale-95"
-                onClick={() => setPasteModal(false)}
-              >
-                Cancel
-              </button>
-              <button
-                className="px-6 py-2.5 bg-indigo-600 hover:bg-indigo-700 text-white font-bold text-sm rounded-xl shadow-md shadow-indigo-600/20 transition-all active:scale-95 flex items-center gap-2"
-                onClick={() => {
-                  if (!pasteText.trim()) {
-                    setSysAlert({
-                      title: "Empty Input",
-                      msg: "Please paste some JSON code first.",
-                      type: "warning",
-                    });
-                    return;
-                  }
-                  setPasteModal(false);
-                  validateAndImportJSON(pasteText); //   Direct purane function me bhej diya
-                }}
-              >
-                <i className="ti ti-bolt"></i> Process JSON
-              </button>
-            </div>
-          </div>
-        </div>
-      )}
-
-      {/* Floating Toast */}
       {toastMsg && (
-        <div className="fixed bottom-10 left-1/2 -translate-x-1/2 bg-slate-800 text-white px-6 py-3 rounded-full shadow-[0_10px_30px_rgb(0,0,0,0.3)] z-[999999] font-bold text-sm flex items-center gap-2 animate-[slideUp_0.3s_ease]">
-          {toastMsg}
-        </div>
-      )}
-
-      {/*   THE SMART JSON ERROR & EDITOR MODAL   */}
-      {jsonModal && (
         <div
-          className="modal-bg flex items-center justify-center p-4 sm:p-6"
-          style={{
-            zIndex: 100000,
-            backdropFilter: "blur(8px)", //PERFECT BLUR
-            background: "rgba(255, 255, 255, 0.2)", //LIGHT TRANSPARENT BACKGROUND (No Black)
-          }}
+          className={`fixed left-1/2 -translate-x-1/2 z-[250] bg-slate-900 text-white px-5 py-2.5 rounded-2xl shadow-xl text-xs font-bold animate-[slideUp_0.2s_ease] ${
+            activeTab === "editor" ? "bottom-20 lg:bottom-6" : "bottom-6"
+          }`}
         >
-          <div className="bg-white w-full max-w-4xl rounded-3xl overflow-hidden shadow-2xl flex flex-col h-[85vh] animate-[popIn_0.3s_ease]">
-            {/* Header */}
-            <div className="px-6 py-4 border-b border-slate-100 bg-slate-50 flex items-center justify-between shrink-0">
-              <div className="flex items-center gap-3">
-                <div className="w-10 h-10 bg-rose-100 text-rose-600 rounded-xl flex items-center justify-center text-xl shadow-inner border border-rose-200">
-                  <i className="ti ti-code-asterix"></i>
-                </div>
-                <div>
-                  <h3 className="text-[18px] font-black text-slate-800 m-0 leading-none tracking-tight">
-                    JSON Validation Failed
-                  </h3>
-                  <p className="text-[11px] font-bold text-slate-500 uppercase tracking-widest mt-1">
-                    Fix the errors below and retry
-                  </p>
-                </div>
-              </div>
-              <button
-                className="w-8 h-8 rounded-full bg-slate-200 text-slate-500 hover:bg-slate-300 transition-colors"
-                onClick={() => setJsonModal(null)}
-              >
-                <i className="ti ti-x text-lg"></i>
-              </button>
-            </div>
-
-            {/* Body: Errors + Code Editor */}
-            <div className="flex-1 flex flex-col lg:flex-row overflow-hidden bg-slate-100/50">
-              {/* Left: Error List */}
-              <div className="lg:w-1/3 bg-white border-b lg:border-b-0 lg:border-r border-slate-200 p-5 overflow-y-auto custom-scrollbar shrink-0">
-                <h4 className="text-[12px] font-extrabold text-rose-600 uppercase tracking-widest mb-4 flex items-center gap-2">
-                  <i className="ti ti-bug"></i> Detected Errors (
-                  {jsonModal.errors.length})
-                </h4>
-                <div className="flex flex-col gap-2">
-                  {jsonModal.errors.map((err, i) => (
-                    <div
-                      key={i}
-                      className="p-3 bg-rose-50 border border-rose-100 rounded-xl text-[12px] font-semibold text-rose-700 leading-snug shadow-sm"
-                    >
-                      {err}
-                    </div>
-                  ))}
-                </div>
-                <div className="mt-5 p-4 bg-blue-50 border border-blue-100 rounded-xl">
-                  <h4 className="text-[11px] font-extrabold text-blue-700 uppercase tracking-widest mb-1">
-                    Quick Tip
-                  </h4>
-                  <p className="text-[11px] font-medium text-blue-600/80 leading-relaxed">
-                    Find the exact question number in the editor on the right,
-                    correct the missing values (like adding [0] to correct
-                    arrays), and click Re-Validate.
-                  </p>
-                </div>
-              </div>
-
-              {/* Right: Code Editor */}
-              <div className="flex-1 p-4 sm:p-5 flex flex-col bg-[#0d1117]">
-                <div className="flex justify-between items-center mb-3">
-                  <span className="text-[11px] font-bold font-mono text-slate-400 bg-slate-800 px-3 py-1 rounded-md">
-                    test_data.json
-                  </span>
-                  <span className="text-[11px] font-bold text-emerald-400 flex items-center gap-1">
-                    <i className="ti ti-edit"></i> Live Editable
-                  </span>
-                </div>
-                <textarea
-                  value={jsonModal.text}
-                  onChange={(e) =>
-                    setJsonModal({ ...jsonModal, text: e.target.value })
-                  }
-                  spellCheck="false"
-                  className="w-full flex-1 bg-transparent text-[#e6edf3] font-mono text-[13px] outline-none resize-none custom-scrollbar leading-relaxed"
-                />
-              </div>
-            </div>
-
-            {/* Footer */}
-            <div className="p-4 sm:p-5 bg-white border-t border-slate-200 flex justify-end gap-3 shrink-0">
-              <button
-                className="px-6 py-2.5 bg-slate-100 hover:bg-slate-200 text-slate-700 font-bold text-sm rounded-xl transition-colors active:scale-95"
-                onClick={() => setJsonModal(null)}
-              >
-                Cancel Import
-              </button>
-              <button
-                className="px-6 py-2.5 bg-emerald-500 hover:bg-emerald-600 text-white font-bold text-sm rounded-xl shadow-md shadow-emerald-500/20 transition-all active:scale-95 flex items-center gap-2"
-                onClick={() => validateAndImportJSON(jsonModal.text)}
-              >
-                <i className="ti ti-refresh"></i> Re-Validate & Import
-              </button>
-            </div>
-          </div>
+          {toastMsg}
         </div>
       )}
     </div>

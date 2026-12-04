@@ -1,10 +1,20 @@
 // src/app/student-dashboard/page.js
 "use client";
-import { useState, useEffect } from "react";
+import { useState, useEffect, useRef } from "react";
 import { useAuth } from "../../context/AuthContext";
 import { useRouter } from "next/navigation";
 import { database } from "../../lib/firebase";
-import { ref, get } from "firebase/database";
+import { ref, get, onValue } from "firebase/database";
+import {
+  beginSync,
+  endSync,
+  getSwrCache,
+  setSwrCache,
+  hasCollectionChanged,
+  readRouteUiState,
+  writeRouteUiState,
+  useSilentRefreshHandler,
+} from "../../lib/silentCache";
 
 export default function StudentDashboard() {
   const { currentUser, loading: authLoading } = useAuth();
@@ -17,6 +27,15 @@ export default function StudentDashboard() {
   // Analysis Mode & Graph Pagination
   const [analysisMode, setAnalysisMode] = useState("insights");
   const [trendPage, setTrendPage] = useState(0);
+  const historyRef = useRef(myHistory);
+  const uiHydratedRef = useRef(false);
+
+  useEffect(() => {
+    historyRef.current = myHistory;
+  }, [myHistory]);
+
+  const studentHistFingerprint = (h) =>
+    `${h?.testId ?? ""}|${h?.score ?? 0}|${h?.totalMarks ?? 0}|${Boolean(h?.isVisible)}|${h?.resultVis ?? ""}|${Boolean(h?.isPublished)}`;
 
   useEffect(() => {
     if (!fetchingResults && myHistory.length > 0) {
@@ -41,140 +60,215 @@ export default function StudentDashboard() {
     return false;
   };
 
-  // 🚀 CLEAN DASHBOARD FETCH WITH RUTHLESS GHOST FILTER & VISIBILITY SYNC
-  useEffect(() => {
-    const fetchDashboardData = async () => {
-      if (!currentUser) {
-        setFetchingResults(false);
-        return;
-      }
+  // 🚀 CLEAN DASHBOARD FETCH WITH SWR CACHE, REALTIME SYNC & VISIBILITY SYNC
+  const syncDashboardData = async (uid, { silent = false } = {}) => {
+    if (!uid) {
+      setFetchingResults(false);
+      return;
+    }
+    if (!silent && historyRef.current.length === 0) {
+      setFetchingResults(true);
+    }
+    beginSync("student_dashboard");
+    try {
+      let historyTemp = [];
       try {
-        setFetchingResults(true);
-        let historyTemp = [];
-        const safeUserKey = currentUser.uid;
+        const userSubSnap = await get(ref(database, `user_submissions/${uid}`));
+        if (userSubSnap.exists()) {
+          const userSubs = userSubSnap.val();
+          const subPromises = Object.keys(userSubs).map(async (key) => {
+            const sub = userSubs[key];
+            if (!sub) return null;
+            const testId = sub.testId || key;
+            if (!testId || testId === "undefined" || sub.score === undefined)
+              return null;
 
-        // 1. O(1) DASHBOARD FETCH WITH METADATA VISIBILITY CHECK
-        try {
-          const userSubSnap = await get(
-            ref(database, `user_submissions/${safeUserKey}`),
-          );
-          if (userSubSnap.exists()) {
-            const userSubs = userSubSnap.val();
+            let title = sub.testTitle || "";
+            let code = sub.testCode || "N/A";
+            let totalMarks = sub.totalMarks;
+            let subject = sub.subject || "General";
+            let tVis = sub.resultVis || "manual";
+            let tReleased = false;
+            let tPubTime = sub.resultPublishTime || null;
 
-            const subPromises = Object.keys(userSubs).map(async (key) => {
-              const sub = userSubs[key];
-              if (!sub) return null;
-              const testId = sub.testId || key;
+            try {
+              const metaSnap = await get(ref(database, `tests_metadata/${testId}`));
+              if (metaSnap.exists()) {
+                const m = metaSnap.val();
+                title = m.title || title;
+                code = m.code || code;
+                totalMarks = m.totalMarks || totalMarks || 100;
+                subject = m.subject || subject || "General";
+                tVis = m.resultVis || sub.resultVis || "manual";
+                tReleased = m.released === true;
+                tPubTime = m.resultPublishTime || sub.resultPublishTime || null;
 
-              if (!testId || testId === "undefined" || sub.score === undefined)
-                return null;
-
-              let title = sub.testTitle || "";
-              let code = sub.testCode || "N/A";
-              let totalMarks = sub.totalMarks;
-              let subject = sub.subject || "General";
-              let tVis = sub.resultVis || "manual";
-              let tReleased = false;
-              let tPubTime = sub.resultPublishTime || null;
-
-              try {
-                let metaSnap = await get(
-                  ref(database, `tests_metadata/${testId}`),
-                );
-
-                if (metaSnap.exists()) {
-                  const m = metaSnap.val();
-                  title = m.title || title;
-                  code = m.code || code;
-                  totalMarks = m.totalMarks || totalMarks || 100;
-                  subject = m.subject || subject || "General";
-                  tVis = m.resultVis || sub.resultVis || "manual";
-                  tReleased = m.released === true;
-                  tPubTime =
-                    m.resultPublishTime || sub.resultPublishTime || null;
-
-                  if (
-                    !title ||
-                    title.trim() === "" ||
-                    title.toLowerCase().includes("unnamed")
-                  )
-                    return null;
-                } else {
-                  if (
-                    !title ||
-                    title.trim() === "" ||
-                    title.toLowerCase().includes("unnamed")
-                  )
-                    return null;
-                }
-              } catch (e) {
                 if (
                   !title ||
                   title.trim() === "" ||
                   title.toLowerCase().includes("unnamed")
                 )
                   return null;
+              } else if (
+                !title ||
+                title.trim() === "" ||
+                title.toLowerCase().includes("unnamed")
+              ) {
+                return null;
               }
+            } catch {
+              if (
+                !title ||
+                title.trim() === "" ||
+                title.toLowerCase().includes("unnamed")
+              )
+                return null;
+            }
 
-              const isVisible = isResultVisible(
-                {
-                  resultVis: tVis,
-                  released: tReleased,
-                  resultPublishTime: tPubTime,
-                },
-                { isPublished: sub.isPublished === true },
-              );
-
-              return {
-                testId: testId,
-                testTitle: title,
-                testCode: code,
-                subject: subject,
-                score: Number(sub.score || 0),
-                totalMarks: Number(totalMarks || 100),
-                correct: sub.correct || 0,
-                wrong: sub.wrong || 0,
-                skipped: sub.skipped || 0,
-                time:
-                  sub.time ||
-                  (sub.timestamp
-                    ? new Date(sub.timestamp).toLocaleString("en-IN")
-                    : "Recent"),
-                sIdx: 0,
-                timestamp: sub.timestamp || 0,
-                isVisible: isVisible,
+            const isVisible = isResultVisible(
+              {
                 resultVis: tVis,
-                isPublished: sub.isPublished === true,
-              };
-            });
+                released: tReleased,
+                resultPublishTime: tPubTime,
+              },
+              { isPublished: sub.isPublished === true },
+            );
 
-            const resolvedSubs = await Promise.all(subPromises);
-            historyTemp.push(...resolvedSubs.filter(Boolean));
-          }
-        } catch (error) {
-          console.warn("Primary fetch error:", error);
+            return {
+              testId,
+              testTitle: title,
+              testCode: code,
+              subject,
+              score: Number(sub.score || 0),
+              totalMarks: Number(totalMarks || 100),
+              correct: sub.correct || 0,
+              wrong: sub.wrong || 0,
+              skipped: sub.skipped || 0,
+              time:
+                sub.time ||
+                (sub.timestamp
+                  ? new Date(sub.timestamp).toLocaleString("en-IN")
+                  : "Recent"),
+              sIdx: 0,
+              timestamp: sub.timestamp || 0,
+              isVisible,
+              resultVis: tVis,
+              isPublished: sub.isPublished === true,
+            };
+          });
+
+          const resolvedSubs = await Promise.all(subPromises);
+          historyTemp.push(...resolvedSubs.filter(Boolean));
         }
-
-        // DEDUPLICATION & SORTING
-        const uniqueHistory = Array.from(
-          new Map(
-            historyTemp.map((item) => [
-              `${item.testId}_${item.timestamp || 0}_${item.score ?? 0}`,
-              item,
-            ]),
-          ).values(),
-        );
-        uniqueHistory.sort((a, b) => (b.timestamp || 0) - (a.timestamp || 0));
-
-        setMyHistory(uniqueHistory);
       } catch (error) {
-        console.error("Error fetching dashboard data:", error);
-      } finally {
-        setFetchingResults(false);
+        console.warn("Primary fetch error:", error);
       }
+
+      const uniqueHistory = Array.from(
+        new Map(
+          historyTemp.map((item) => [
+            `${item.testId}_${item.timestamp || 0}_${item.score ?? 0}`,
+            item,
+          ]),
+        ).values(),
+      );
+      uniqueHistory.sort((a, b) => (b.timestamp || 0) - (a.timestamp || 0));
+
+      setSwrCache(uid, "student_history_summary", uniqueHistory);
+      if (
+        hasCollectionChanged(
+          historyRef.current,
+          uniqueHistory,
+          studentHistFingerprint,
+        )
+      ) {
+        setMyHistory(uniqueHistory);
+      }
+    } catch (error) {
+      console.error("Error fetching dashboard data:", error);
+    } finally {
+      setFetchingResults(false);
+      endSync("student_dashboard", true);
+    }
+  };
+
+  useEffect(() => {
+    const uid = currentUser?.uid;
+    if (!uid) {
+      Promise.resolve().then(() => setFetchingResults(false));
+      return undefined;
+    }
+
+    let isCancelled = false;
+    Promise.resolve().then(() => {
+      if (isCancelled) return;
+      const savedUi = readRouteUiState(`student_dashboard::${uid}`);
+      if (savedUi) {
+        if (savedUi.analysisMode) setAnalysisMode(savedUi.analysisMode);
+        if (Number.isInteger(savedUi.trendPage)) setTrendPage(savedUi.trendPage);
+        if (Number.isFinite(savedUi.scrollY) && savedUi.scrollY > 0) {
+          requestAnimationFrame(() =>
+            window.scrollTo({ top: savedUi.scrollY, behavior: "instant" }),
+          );
+        }
+      }
+      uiHydratedRef.current = true;
+
+      const cached = getSwrCache(uid, "student_history_summary");
+      if (Array.isArray(cached) && cached.length > 0) {
+        setMyHistory(cached);
+        setFetchingResults(false);
+        syncDashboardData(uid, { silent: true });
+      } else {
+        syncDashboardData(uid, { silent: false });
+      }
+    });
+
+    // Live realtime delta when new scores or released status land in user_submissions
+    let skipInitialEmit = true;
+    const unsub = onValue(ref(database, `user_submissions/${uid}`), () => {
+      if (skipInitialEmit) {
+        skipInitialEmit = false;
+        return;
+      }
+      if (!isCancelled) syncDashboardData(uid, { silent: true });
+    });
+
+    return () => {
+      isCancelled = true;
+      unsub();
     };
-    fetchDashboardData();
-  }, [currentUser]);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [currentUser?.uid]);
+
+  useEffect(() => {
+    if (!currentUser?.uid || !uiHydratedRef.current) return;
+    writeRouteUiState(`student_dashboard::${currentUser.uid}`, {
+      analysisMode,
+      trendPage,
+      scrollY: typeof window !== "undefined" ? window.scrollY : 0,
+    });
+  }, [currentUser?.uid, analysisMode, trendPage]);
+
+  useEffect(() => {
+    if (!currentUser?.uid || typeof window === "undefined") return undefined;
+    const uid = currentUser.uid;
+    const onHide = () => {
+      writeRouteUiState(`student_dashboard::${uid}`, {
+        analysisMode,
+        trendPage,
+        scrollY: window.scrollY,
+      });
+    };
+    window.addEventListener("pagehide", onHide);
+    return () => window.removeEventListener("pagehide", onHide);
+  }, [currentUser?.uid, analysisMode, trendPage]);
+
+  useSilentRefreshHandler("student_dashboard", async () => {
+    if (currentUser?.uid) {
+      await syncDashboardData(currentUser.uid, { silent: true });
+    }
+  });
 
   // Loading Skeleton (Clean White & Slate)
   if (authLoading || fetchingResults) {

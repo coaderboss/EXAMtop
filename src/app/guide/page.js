@@ -9,7 +9,10 @@ function GuideContent() {
   const searchParams = useSearchParams();
   const { userRole, loading } = useAuth();
   
-  const [activeTopic, setActiveTopic] = useState("create");
+  const urlTopic = searchParams.get("topic")?.split("/").pop();
+  const [selectedTopic, setSelectedTopic] = useState(null);
+  const activeTopic = selectedTopic || urlTopic || "create";
+  const setActiveTopic = (t) => setSelectedTopic(t);
 
   // Determine which sidebar items to show based on Role
   const examinerModules = [
@@ -25,15 +28,6 @@ function GuideContent() {
     { id: "arena", label: "Practice Arena", icon: "ti-swords", color: "amber" }
   ];
 
-  // Set initial topic from URL
-  useEffect(() => {
-    const topic = searchParams.get("topic");
-    if (topic) {
-      const cleanTopic = topic.split('/').pop(); 
-      setActiveTopic(cleanTopic);
-    }
-  }, [searchParams]);
-
   // Loading state while checking role
   if (loading) {
     return <div className="min-h-screen flex items-center justify-center bg-slate-50"><div className="spinner"></div></div>;
@@ -45,162 +39,278 @@ function GuideContent() {
   const guideData = {
     create: {
       title: "Test Creator Masterclass",
-      subtitle: "Learn how to build, secure, and publish professional-grade assessments.",
+      subtitle: "Comprehensive guide to building, securing, configuring, and bulk-importing professional-grade assessments.",
       icon: "ti-pencil-code",
       sections: [
         {
-          title: "1. Exam Logic & Smart Shuffle",
-          desc: "Set up your exam structure effortlessly. Divide the test into logical Sections (e.g., Physics, Maths) by simply typing them separated by commas. Set precise Negative Marking for incorrect answers. When you enable 'Smart Shuffle', questions are randomized strictly within their own sections, and our AI detects fixed options like 'All of the above' or 'None of these' and automatically locks them at the bottom so the question logic never breaks.",
+          title: "1. Assessment Identity & Smart Configuration",
+          desc: "Set up your exam structure effortlessly. Enter an Assessment Title, Subject, and divide the test into logical Sections (e.g. Physics, Chemistry, Mathematics) simply by typing them comma-separated. Use Duration preset chips (30m, 60m, 90m, 180m) or enter custom minutes. With Auto-Sync Marks enabled, Total Marks dynamically recalculate whenever questions or marks change. Set negative marking per question or globally (-0, -0.25, -0.5, -1.0). The Hall Intake Deadline enforces a strict close timestamp: new candidates cannot enter after the deadline, while candidates already inside get their full duration.",
           mockup: (
-            <div className="flex flex-col gap-4 w-full">
+            <div className="flex flex-col gap-3.5 w-full">
                {/* Config Card */}
-               <div className="bg-white border border-slate-200 p-4 sm:p-5 rounded-[20px] shadow-[0_4px_15px_rgba(0,0,0,0.03)] w-full">
-                  <div className="text-[12px] font-extrabold text-slate-800 uppercase tracking-widest mb-4 flex items-center gap-1.5">
-                      <i className="ti ti-settings text-blue-500 text-lg"></i> Basic Configuration
+               <div className="bg-white border border-slate-200 p-4 sm:p-5 rounded-2xl shadow-xs w-full space-y-3">
+                  <div className="text-[11px] font-extrabold text-slate-800 uppercase tracking-widest flex items-center justify-between border-b border-slate-100 pb-2.5">
+                     <span className="flex items-center gap-1.5"><i className="ti ti-settings text-blue-500 text-base"></i> Basic Configuration</span>
+                     <span className="text-[10px] bg-blue-50 text-blue-700 px-2 py-0.5 rounded-full font-bold">Live Synced</span>
                   </div>
-                  <div className="grid grid-cols-2 gap-3 sm:gap-4">
+                  <div className="grid grid-cols-2 gap-2.5 sm:gap-3">
                      <div>
-                        <label className="text-[10px] font-extrabold text-slate-400 uppercase tracking-widest block mb-1.5">Sections</label>
-                        <div className="w-full px-3 py-2.5 bg-slate-50 border border-slate-200 rounded-xl text-[13px] font-bold text-slate-700 truncate shadow-inner">Physics, Maths</div>
+                        <label className="text-[10px] font-extrabold text-slate-400 uppercase tracking-widest block mb-1">Sections</label>
+                        <div className="w-full px-2.5 py-1.5 bg-slate-50 border border-slate-200 rounded-xl text-xs font-bold text-slate-700 truncate">Physics, Chemistry, Maths</div>
                      </div>
                      <div>
-                        <label className="text-[10px] font-extrabold text-slate-400 uppercase tracking-widest block mb-1.5">Negative Marking</label>
-                        <div className="w-full px-3 py-2.5 bg-rose-50/50 border border-rose-100 rounded-xl text-[13px] font-black text-rose-600 flex items-center gap-1 shadow-inner"><i className="ti ti-minus text-rose-500"></i> 1.00</div>
+                        <label className="text-[10px] font-extrabold text-slate-400 uppercase tracking-widest block mb-1">Duration</label>
+                        <div className="w-full px-2.5 py-1.5 bg-slate-50 border border-slate-200 rounded-xl text-xs font-black text-amber-600 flex items-center gap-1"><i className="ti ti-clock text-amber-500"></i> 180 Mins</div>
+                     </div>
+                     <div>
+                        <label className="text-[10px] font-extrabold text-slate-400 uppercase tracking-widest block mb-1">Total Marks</label>
+                        <div className="w-full px-2.5 py-1.5 bg-emerald-50/80 border border-emerald-200 rounded-xl text-xs font-black text-emerald-700 flex items-center justify-between">
+                          <span>300 M</span>
+                          <span className="text-[9px] font-bold text-emerald-600 uppercase">Auto-Sync</span>
+                        </div>
+                     </div>
+                     <div>
+                        <label className="text-[10px] font-extrabold text-slate-400 uppercase tracking-widest block mb-1">Negative Marking</label>
+                        <div className="w-full px-2.5 py-1.5 bg-rose-50/60 border border-rose-200 rounded-xl text-xs font-black text-rose-600 flex items-center gap-1"><i className="ti ti-minus text-rose-500"></i> 1.00 Marks</div>
                      </div>
                   </div>
                </div>
                
-               {/* Smart Shuffle Toggles */}
-               <div className="bg-slate-50 border border-slate-200 p-4 sm:p-5 rounded-[20px] shadow-inner w-full flex flex-col gap-3">
-                  <div className="flex items-center justify-between">
-                     <div>
-                       <div className="font-bold text-[13px] text-slate-800">Shuffle Questions</div>
-                       <div className="text-[11px] font-medium text-slate-500">Randomize, but keep within sections</div>
-                     </div>
-                     <div className="w-11 h-6 rounded-full bg-blue-600 relative shadow-inner cursor-not-allowed shrink-0">
-                       <div className="absolute top-[2px] right-[2px] w-5 h-5 bg-white rounded-full shadow-sm"></div>
-                     </div>
+               {/* Intake Deadline Mockup */}
+               <div className="bg-slate-50 border border-slate-200 p-3 rounded-xl flex items-center justify-between text-xs">
+                  <div className="flex items-center gap-2 text-slate-700 font-bold">
+                    <i className="ti ti-calendar-time text-indigo-600 text-base"></i>
+                    <span>Hall Intake Deadline:</span>
                   </div>
-                  <div className="w-full h-[1px] bg-slate-200/60"></div>
-                  <div className="flex items-center justify-between">
-                     <div>
-                       <div className="font-bold text-[13px] text-slate-800 flex items-center gap-1.5"><i className="ti ti-brain text-amber-500"></i> Smart Option Shuffle</div>
-                       <div className="text-[11px] font-medium text-slate-500">Auto-locks "All of the above" at bottom</div>
-                     </div>
-                     <div className="w-11 h-6 rounded-full bg-blue-600 relative shadow-inner cursor-not-allowed shrink-0">
-                       <div className="absolute top-[2px] right-[2px] w-5 h-5 bg-white rounded-full shadow-sm"></div>
-                     </div>
-                  </div>
+                  <span className="font-mono text-[11px] font-bold text-slate-600 bg-white px-2 py-1 rounded-lg border border-slate-200">2026-11-30 18:00</span>
                </div>
             </div>
           )
         },
         {  
-          title: "2. Security & Anti-Cheat Toggles",
-          desc: "Protect your exam integrity with a single click. The Anti-Cheat Engine actively monitors student behavior, tracks tab-switching, and logs off-screen activity. Enforcing Full-Screen ensures students cannot access other applications during the test.",
+          title: "2. Anti-Cheat Engine & 3-Strike Auto-Submit Policy",
+          desc: "ExamiTop features a military-grade proctoring shield. The Anti-Cheat Sensor actively detects browser tab-switching, window minimization, and off-screen mouse focus changes. Strict Full-Screen Lockdown locks the candidate browser before the exam starts. Disables right-click, copy-paste (Ctrl+C, Ctrl+V), and developer tools (F12). ExamiTop implements a strict 3-Strike Warning Policy: Strike 1 gives an immediate audio-visual warning; Strike 2 provides an urgent final warning; on Strike 3, the exam engine instantly freezes all candidate inputs and automatically submits the paper to the database with a security violation flag. No second chances.",
           mockup: (
             <div className="flex flex-col gap-3 w-full">
-              <div className="flex items-center justify-between p-3.5 bg-rose-50/80 border border-rose-100 rounded-xl">
-                <div>
-                  <div className="font-bold text-[13px] text-rose-700 flex items-center gap-1.5"><i className="ti ti-shield-half-filled"></i> Anti-Cheat Engine</div>
-                  <div className="text-[11px] font-medium text-rose-600/80 mt-0.5">Block tab switching and copy-paste</div>
-                </div>
-                <div className="w-11 h-6 rounded-full bg-rose-500 relative shadow-inner cursor-not-allowed">
-                  <div className="absolute top-[2px] right-[2px] w-5 h-5 bg-white rounded-full shadow-sm"></div>
-                </div>
+              {/* Strike Counter Mockup */}
+              <div className="bg-slate-900 text-white p-3.5 rounded-2xl border border-slate-800 space-y-2">
+                 <div className="flex items-center justify-between text-xs">
+                    <span className="font-bold flex items-center gap-1.5 text-rose-400">
+                      <i className="ti ti-shield-alert"></i> 3-Strike Violation Policy
+                    </span>
+                    <span className="text-[10px] font-black uppercase tracking-wider px-2 py-0.5 rounded-full bg-rose-500/20 text-rose-300 border border-rose-500/30">
+                      Auto-Submit Armed
+                    </span>
+                 </div>
+                 
+                 <div className="grid grid-cols-3 gap-2 text-center text-[10px] font-bold">
+                    <div className="p-2 rounded-xl bg-amber-500/20 border border-amber-500/30 text-amber-300">
+                       <span className="block font-black text-xs">Strike 1</span>
+                       Warning Alert
+                    </div>
+                    <div className="p-2 rounded-xl bg-orange-500/20 border border-orange-500/30 text-orange-300">
+                       <span className="block font-black text-xs">Strike 2</span>
+                       Final Notice
+                    </div>
+                    <div className="p-2 rounded-xl bg-rose-600 text-white shadow-sm">
+                       <span className="block font-black text-xs">Strike 3</span>
+                       ⚡ Auto-Submit
+                    </div>
+                 </div>
               </div>
-              <div className="flex items-center justify-between p-3.5 bg-rose-50/80 border border-rose-100 rounded-xl opacity-60">
-                <div>
-                  <div className="font-bold text-[13px] text-rose-700 flex items-center gap-1.5"><i className="ti ti-maximize"></i> Enforce Full-Screen</div>
-                  <div className="text-[11px] font-medium text-rose-600/80 mt-0.5">Warn if full-screen is exited</div>
-                </div>
-                <div className="w-11 h-6 rounded-full bg-slate-300 relative shadow-inner cursor-not-allowed">
-                  <div className="absolute top-[2px] left-[2px] w-5 h-5 bg-white rounded-full shadow-sm"></div>
-                </div>
-              </div>
-            </div>
-          )
-        },
-        {
-          title: "3. Bulk JSON Import",
-          desc: "Don't type questions one by one! Download our Universal JSON Template, fill it out using Excel or any text editor, and import hundreds of questions instantly. You can even paste the raw JSON code directly into the browser.",
-          mockup: (
-            <div className="flex flex-wrap gap-3 w-full bg-slate-50 p-5 rounded-2xl border border-slate-200 items-center justify-center">
-               <button className="px-4 py-2.5 bg-white border border-slate-200 text-blue-600 font-bold text-[13px] rounded-xl shadow-sm flex items-center gap-2 pointer-events-none"><i className="ti ti-download text-lg"></i> JSON Template</button>
-               <button className="px-4 py-2.5 bg-white border border-slate-200 text-indigo-600 font-bold text-[13px] rounded-xl shadow-sm flex items-center gap-2 pointer-events-none"><i className="ti ti-clipboard text-lg"></i> Paste JSON</button>
-               <button className="px-4 py-2.5 bg-white border border-slate-200 text-emerald-600 font-bold text-[13px] rounded-xl shadow-sm flex items-center gap-2 pointer-events-none"><i className="ti ti-upload text-lg"></i> Import JSON</button>
-            </div>
-          )
-        },
-        {
-          title: "4. Hybrid Figures (TikZ & SMILES)",
-          desc: "Forget uploading heavy images. Our engine natively renders Chemistry structures and Math geometry directly from code. Select 'SMILES' for molecular bonds, or 'TikZ' for precise mathematical graphs.",
-          mockup: (
-            <div className="w-full bg-white border border-slate-200 rounded-xl p-4 shadow-sm">
-                <div className="flex justify-between items-center mb-3">
-                   <label className="text-[12px] font-extrabold text-slate-700 flex items-center gap-1.5"><i className="ti ti-vector text-indigo-500"></i> Figure / Diagram</label>
-                   <span className="bg-white border border-slate-200 text-slate-700 font-bold text-[11px] rounded-md px-3 py-1 shadow-sm">Math (TikZ)</span>
-                </div>
-                <div className="w-full p-3 bg-slate-900 text-emerald-400 border border-slate-800 rounded-lg text-[11px] font-mono mb-3">
-                   \begin{'{'}tikzpicture{'}'}<br/>
-                   \draw[thick, blue] (0,0) parabola (3,2.5);<br/>
-                   \end{'{'}tikzpicture{'}'}
-                </div>
-                <div className="bg-slate-50 border border-slate-200 rounded-lg h-24 flex items-center justify-center relative overflow-hidden">
-                    {/* Simulated Parabola */}
-                    <div className="w-16 h-16 border-b-2 border-r-2 border-blue-500 rounded-br-full absolute bottom-4 left-1/2 -translate-x-1/2"></div>
-                </div>
-            </div>
-          )
-        },
-        {
-          title: "5. MathJax Support",
-          desc: "Write complex mathematical formulas inline with your text. Simply wrap your LaTeX code inside double dollar signs ( $$ ) and our engine will convert it into crisp, vector-based equations automatically.",
-          mockup: (
-            <div className="w-full">
-               <div className="bg-slate-50 p-3 rounded-t-xl text-slate-700 font-mono text-[12px] border border-slate-200 border-b-0">
-                    Find the root of {"$$x = \\frac{-b \\pm \\sqrt{b^2-4ac}}{2a}$$"}
-                </div>
-                <div className="p-4 bg-blue-50/50 border border-blue-200 rounded-b-xl text-[14px] text-slate-800 flex items-center gap-2">
-                    <i className="ti ti-math-symbols text-xl text-blue-500"></i>
-                    <span>Find the root of <strong className="font-serif text-[15px]">x = (-b ± √(b² - 4ac)) / 2a</strong></span>
-                </div>
-            </div>
-          )
-        },
-        {
-          title: "6. Optional Questions (JEE Style)",
-          desc: "Create flexible exam patterns by allowing students to attempt a specific number of questions per section. If you set 'Attempt Any 5' for Physics, the system will only grade their best 5 attempts.",
-          mockup: (
-            <div className="w-full flex items-center justify-between p-4 bg-indigo-50/50 border border-indigo-100 rounded-xl">
-                <span className="text-[14px] font-bold text-indigo-900"><i className="ti ti-folder text-indigo-400 mr-1.5"></i> Physics Section</span>
-                <div className="flex items-center gap-2">
-                  <span className="text-[11px] font-extrabold text-slate-500 uppercase">Attempt Any:</span>
-                  <div className="w-14 py-1.5 bg-white border border-indigo-200 rounded-lg text-[14px] font-black text-indigo-700 text-center shadow-sm">5</div>
-                </div>
-            </div>
-          )
-        },
-        {
-          title: "7. Publishing & Result Visibility",
-          desc: "Control when your students see their scores. Choose 'Instant' for immediate feedback, 'Scheduled' to auto-publish at a future date, or 'Manual Release' to hold scores until you verify them in the Vault.",
-          mockup: (
-            <div className="w-full space-y-4">
-                <div className="flex gap-4">
-                  <div className="flex-1 bg-white border border-slate-200 p-3 rounded-xl shadow-sm">
-                     <div className="text-[11px] font-bold text-slate-500 mb-1">Result Visibility</div>
-                     <div className="text-[13px] font-black text-slate-800 flex justify-between items-center">Scheduled (Auto-Publish) <i className="ti ti-chevron-down text-slate-400"></i></div>
+
+              {/* Toggles */}
+              <div className="space-y-2">
+                <div className="flex items-center justify-between p-3 bg-emerald-50/70 border border-emerald-200 rounded-xl">
+                  <div>
+                    <div className="font-bold text-xs text-emerald-900 flex items-center gap-1.5">
+                      <i className="ti ti-radar text-emerald-600"></i> Anti-Cheat Sensor Radar
+                    </div>
+                    <div className="text-[10px] font-medium text-emerald-700/80 mt-0.5">
+                      Tracks tab-switching, window blur, and copy-paste blocks
+                    </div>
+                  </div>
+                  <div className="w-10 h-5 rounded-full bg-emerald-600 relative shrink-0">
+                    <div className="absolute top-[2px] right-[2px] w-4 h-4 bg-white rounded-full shadow-xs"></div>
                   </div>
                 </div>
-                
-                {/* Save & Publish Mockup */}
-                <div className="bg-slate-50 p-5 rounded-2xl border border-slate-200 text-center mt-4">
-                   <div className="bg-white border-2 border-dashed border-slate-300 rounded-xl p-4 mb-4 max-w-[200px] mx-auto">
-                      <div className="text-[10px] font-extrabold text-slate-400 uppercase tracking-widest mb-1">Secure Code</div>
-                      <div className="text-3xl font-black text-blue-600 tracking-[0.2em] font-mono">X9L2Q</div>
-                   </div>
-                   <button className="px-6 py-2.5 bg-blue-600 text-white font-bold text-[13px] rounded-xl shadow-md shadow-blue-600/20 pointer-events-none w-full max-w-[200px]"><i className="ti ti-device-floppy"></i> Save & Publish</button>
+
+                <div className="flex items-center justify-between p-3 bg-indigo-50/70 border border-indigo-200 rounded-xl">
+                  <div>
+                    <div className="font-bold text-xs text-indigo-900 flex items-center gap-1.5">
+                      <i className="ti ti-arrows-maximize text-indigo-600"></i> Strict Full-Screen Lockdown
+                    </div>
+                    <div className="text-[10px] font-medium text-indigo-700/80 mt-0.5">
+                      Forces fullscreen; exiting triggers strike penalty
+                    </div>
+                  </div>
+                  <div className="w-10 h-5 rounded-full bg-indigo-600 relative shrink-0">
+                    <div className="absolute top-[2px] right-[2px] w-4 h-4 bg-white rounded-full shadow-xs"></div>
+                  </div>
                 </div>
+              </div>
+            </div>
+          )
+        },
+        {
+          id: "json-import",
+          title: "3. Universal Bulk JSON Import & Smart Studio",
+          desc: "Import dozens or hundreds of questions in seconds using the Universal Assessment JSON format. Whether generated by ChatGPT, Gemini, or exported from question banks, Smart Studio features a 0ms idempotent Auto-Repair engine directly in the browser. In raw JSON, LaTeX backslashes (\\frac, \\sqrt, \\alpha) are invalid escape sequences unless doubled (\\\\frac, \\\\sqrt). Smart Studio detects and repairs these in 0ms without server roundtrips, strips trailing commas, normalizes Python single quotes, wraps unquoted keys, and highlights exact line and column diagnostics when syntax errors occur. Running Auto-Repair multiple times is guaranteed idempotent and will never duplicate slashes.",
+          mockup: (
+            <div className="w-full space-y-3">
+               {/* JSON Schema Preview Card */}
+               <div className="bg-slate-950 rounded-2xl border border-slate-800 p-3.5 font-mono text-[10px] sm:text-[11px] text-emerald-400 overflow-x-auto shadow-inner">
+                  <div className="text-[10px] text-slate-500 font-bold uppercase tracking-wider mb-1.5">{"// Universal Question JSON Schema Example"}</div>
+                  <pre className="text-slate-300 leading-relaxed">
+{`[
+  {
+    "type": "mcq", // mcq | msq | integer | subjective
+    "text": "Evaluate: $$\\int_0^1 \\\\frac{x^2}{\\\\sqrt{1-x}} dx$$",
+    "marks": 4,
+    "section": "Physics",
+    "options": ["1/2", "3/8", "16/15", "None of these"],
+    "correct": [2], // 0-based index: [2] -> Option C
+    "explanation": "Standard Beta-Gamma substitution."
+  },
+  {
+    "type": "integer",
+    "text": "Number of isomers of Benzene (C6H6)",
+    "marks": 4,
+    "section": "Chemistry",
+    "figureType": "smiles",
+    "figureData": "c1ccccc1",
+    "correctInt": 1
+  }
+]`}
+                  </pre>
+               </div>
+
+               {/* Quick Rules Grid */}
+               <div className="grid grid-cols-1 sm:grid-cols-2 gap-2 text-xs">
+                  <div className="p-2.5 bg-blue-50/80 border border-blue-200 rounded-xl">
+                     <span className="font-extrabold text-blue-900 block mb-0.5">📐 LaTeX Backslash Escaping</span>
+                     <span className="text-[10px] text-blue-800 leading-normal">
+                        Raw JSON requires double backslashes for math: <code>\\\\frac</code>, <code>\\\\alpha</code>. Auto-repair converts unescaped slashes automatically.
+                     </span>
+                  </div>
+                  <div className="p-2.5 bg-emerald-50/80 border border-emerald-200 rounded-xl">
+                     <span className="font-extrabold text-emerald-900 block mb-0.5">🪄 Idempotent Auto-Repair</span>
+                     <span className="text-[10px] text-emerald-800 leading-normal">
+                        Strips trailing commas, fixes single quotes, and cleans formatting. Repeated clicks will never produce extra slashes.
+                     </span>
+                  </div>
+               </div>
+            </div>
+          )
+        },
+        {
+          title: "4. Question Studio, LaTeX Math & SMILES Chemistry",
+          desc: "Create diverse question formats: Single Choice MCQs, Multiple Choice MSQs (multiple correct selections), Numerical Integer questions (JEE Adv style), or Subjective questions. Full MathJax LaTeX math rendering is supported: use $...$ for inline formulas ($x^2+y^2=r^2$) or $$...$$ for centered display equations ($$\\int_0^\\infty e^{-x}dx = 1$$). For Chemistry, forget blurry raster images: select 'SMILES' figure type and enter chemical shorthand (e.g. c1ccccc1 for Benzene, CC(=O)O for Acetic Acid) to render interactive vector molecular structures.",
+          mockup: (
+            <div className="w-full space-y-3">
+               <div className="bg-slate-50 p-3 rounded-xl border border-slate-200 text-xs">
+                  <div className="text-[10px] font-bold text-slate-400 uppercase tracking-widest mb-1">MathJax Live Rendering</div>
+                  <div className="font-mono text-[11px] text-slate-700 bg-white p-2 rounded-lg border border-slate-200 mb-2">
+                     Solve for x: {"$$x = \\frac{-b \\pm \\sqrt{b^2-4ac}}{2a}$$"}
+                  </div>
+                  <div className="p-2.5 bg-blue-50 border border-blue-200 rounded-lg text-slate-800 font-bold flex items-center gap-2">
+                     <i className="ti ti-math-symbols text-blue-600 text-lg"></i>
+                     <span>Solve for x: <strong className="font-serif">x = (-b ± √(b² - 4ac)) / 2a</strong></span>
+                  </div>
+               </div>
+
+               <div className="bg-slate-50 p-3 rounded-xl border border-slate-200 text-xs flex items-center justify-between">
+                  <div>
+                    <div className="text-[10px] font-bold text-slate-400 uppercase tracking-widest">SMILES Vector Chemistry</div>
+                    <div className="font-mono text-[11px] font-bold text-indigo-600 mt-0.5">SMILES: c1ccccc1 (Benzene)</div>
+                  </div>
+                  <span className="px-2 py-1 rounded-md bg-white border border-slate-200 text-[10px] font-bold text-slate-600">SVG Rendered</span>
+               </div>
+            </div>
+          )
+        },
+        {
+          title: "5. Candidate Navigation & Exam Flexibility",
+          desc: "Tailor the exam experience to your exact testing model. Enable 'Free Question Navigation' to allow students to freely traverse back and forth between questions; disable it for strict forward-only exams (CAT/GATE pattern). 'Allow Modifying Answers' lets candidates change their choices before final submission. 'Display Palette' controls whether the numbered question grid is visible. Enable 'Randomize Questions' to shuffle question order per candidate, and 'Shuffle Options' to scramble choice letters (A/B/C/D) uniquely per student while automatically pinning fixed options like 'All of the above' or 'None of these' at the bottom.",
+          mockup: (
+            <div className="grid grid-cols-2 gap-2 text-xs w-full">
+               <div className="p-2.5 bg-slate-50 border border-slate-200 rounded-xl">
+                  <span className="font-bold text-slate-800 block text-[11px]">Free Navigation</span>
+                  <span className="text-[10px] text-slate-500">Back &amp; forth traversal</span>
+               </div>
+               <div className="p-2.5 bg-slate-50 border border-slate-200 rounded-xl">
+                  <span className="font-bold text-slate-800 block text-[11px]">Modify Answers</span>
+                  <span className="text-[10px] text-slate-500">Change choice anytime</span>
+               </div>
+               <div className="p-2.5 bg-slate-50 border border-slate-200 rounded-xl">
+                  <span className="font-bold text-slate-800 block text-[11px]">Shuffle Questions</span>
+                  <span className="text-[10px] text-slate-500">Random order per student</span>
+               </div>
+               <div className="p-2.5 bg-slate-50 border border-slate-200 rounded-xl">
+                  <span className="font-bold text-slate-800 block text-[11px]">Shuffle Options</span>
+                  <span className="text-[10px] text-slate-500">Scramble choices A/B/C/D</span>
+               </div>
+            </div>
+          )
+        },
+        {
+          title: "6. Section Rules (Attempt Any X of Y)",
+          desc: "Set up JEE-style optional question rules. If your assessment has sections (e.g. Physics Section B has 10 integer questions, but candidates only need to attempt any 5), enter the limit in Section Attempt Rules. The evaluation engine automatically recognizes the rule and grades only the student's allowed number of attempts, giving candidates maximum flexibility.",
+          mockup: (
+            <div className="w-full flex items-center justify-between p-3.5 bg-indigo-50/70 border border-indigo-200 rounded-xl">
+                <div>
+                   <span className="text-xs font-bold text-indigo-900 block"><i className="ti ti-folder text-indigo-500 mr-1"></i> Section B: Numerical</span>
+                   <span className="text-[10px] text-indigo-700">10 questions available</span>
+                </div>
+                <div className="flex items-center gap-1.5">
+                  <span className="text-[10px] font-extrabold text-slate-500 uppercase">Limit:</span>
+                  <div className="w-12 py-1 bg-white border border-indigo-200 rounded-lg text-xs font-black text-indigo-700 text-center shadow-2xs">5</div>
+                </div>
+            </div>
+          )
+        },
+        {
+          title: "7. Access Control & Result Transparency",
+          desc: "Control candidate entry permissions and score publication. Choose 'Private 6-Digit Code Required' for gated exams where only candidates with the code (e.g. X9L2Q1) can enter, or 'Radar Broadcast' for open nearby discovery. For results, choose 'Instant' to reveal scores and step-by-step solutions immediately on submit, 'Scheduled' to hold results until a designated future date and time, or 'Hidden' for confidential examiner-graded tests where students only see 'Submission Received'. Toggle Score Transparency to show detailed marks breakdown or Pass/Fail only.",
+          mockup: (
+            <div className="w-full space-y-3">
+                <div className="grid grid-cols-2 gap-2 text-xs">
+                   <div className="p-2.5 bg-white border border-slate-200 rounded-xl">
+                      <span className="text-[10px] font-bold text-slate-400 block mb-0.5">Entry Mode</span>
+                      <span className="font-bold text-slate-800 text-[11px]">Private 6-Digit Code</span>
+                   </div>
+                   <div className="p-2.5 bg-white border border-slate-200 rounded-xl">
+                      <span className="text-[10px] font-bold text-slate-400 block mb-0.5">Results</span>
+                      <span className="font-bold text-blue-600 text-[11px]">Scheduled Release</span>
+                   </div>
+                </div>
+
+                <div className="bg-slate-50 border border-slate-200 p-2.5 rounded-xl flex items-center justify-between text-xs">
+                   <span className="font-mono text-sm font-black text-indigo-600 bg-white px-2.5 py-1 rounded-lg border border-slate-200">CODE: X9L2Q1</span>
+                   <span className="text-[10px] font-bold text-slate-500">Auto-Generated on Publish</span>
+                </div>
+            </div>
+          )
+        },
+        {
+          title: "8. Pre-Flight Exam Settings Audit Modal",
+          desc: "To guarantee zero configuration blunders, ExamiTop includes a Pre-Flight Settings Audit system. If an examiner drafts questions and clicks 'Publish' directly from the question editor without reviewing exam settings (duration, total marks, negative marking, proctoring safeguards), an audit modal intercepts the action. The modal presents a consolidated checklist and lets you review settings in 1-click or proceed with confidence.",
+          mockup: (
+            <div className="w-full bg-slate-900 text-white p-3.5 rounded-2xl border border-slate-800 space-y-2 text-xs">
+               <div className="flex items-center gap-2 text-amber-400 font-bold border-b border-slate-800 pb-2">
+                  <i className="ti ti-shield-check text-base"></i>
+                  <span>Pre-Flight Settings Audit</span>
+               </div>
+               <div className="text-[11px] text-slate-300 space-y-1">
+                  <div>✓ Duration: 180 Minutes</div>
+                  <div>✓ Total Marks: 300 Marks (Auto-Synced)</div>
+                  <div>✓ Anti-Cheat: Active (3-Strike Policy Armed)</div>
+                  <div>✓ Result Visibility: Scheduled</div>
+               </div>
+               <div className="pt-1 flex gap-2">
+                  <span className="px-2.5 py-1 bg-blue-600 rounded-lg text-[10px] font-bold text-white">Review Settings</span>
+                  <span className="px-2.5 py-1 bg-emerald-600 rounded-lg text-[10px] font-bold text-white">Confirm &amp; Publish</span>
+               </div>
             </div>
           )
         }
@@ -1106,7 +1216,7 @@ function GuideContent() {
               <div className="space-y-12">
                 {currentGuide.sections.length > 0 ? (
                   currentGuide.sections.map((sec, idx) => (
-                    <div key={idx} className="flex flex-col lg:flex-row gap-8 items-start animate-[slideUp_0.4s_ease] border-b border-slate-200/60 pb-12 last:border-0 last:pb-0">
+                    <div id={sec.id || undefined} key={idx} className="flex flex-col lg:flex-row gap-8 items-start animate-[slideUp_0.4s_ease] border-b border-slate-200/60 pb-12 last:border-0 last:pb-0 scroll-mt-24">
                        
                        {/* Left Side: Text */}
                        <div className="lg:w-1/2 shrink-0">

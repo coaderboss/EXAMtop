@@ -1,6 +1,12 @@
 // src/app/api/tests/create/route.js
 import { NextResponse } from "next/server";
 import { adminDb, adminAuth } from "../../../../lib/firebaseAdmin"; // Ensure correct path
+import {
+  MAX_QUESTIONS_PER_TEST,
+  isValidTestId,
+  validatePublishMetadata,
+  validateQuestionItem,
+} from "../../../../lib/securityValidators";
 
 export const dynamic = "force-dynamic";
 
@@ -37,14 +43,63 @@ export async function POST(req) {
     }
 
     const uid = decodedToken.uid;
-    const body = await req.json();
-    const { testId, testMetadata, testQuestions } = body;
+    if (decodedToken.firebase?.sign_in_provider === "anonymous") {
+      return NextResponse.json(
+        { error: "Anonymous accounts cannot publish exams." },
+        { status: 403 },
+      );
+    }
 
-    if (!testId || !testMetadata || !testQuestions) {
+    // 🛡️ SEC-ROLE: Enforce server-side Examiner/Admin role before quota or DB writes
+    const roleSnap = await adminDb.ref(`users/${uid}/role`).once("value");
+    const roleVal = roleSnap.val();
+    if (roleVal !== "examiner" && roleVal !== "admin") {
+      return NextResponse.json(
+        { error: "Forbidden: Only authorized examiners can publish exams." },
+        { status: 403 },
+      );
+    }
+
+    const body = await req.json();
+    const { testId, testMetadata, testQuestions } = body || {};
+
+    if (!testId || !testMetadata || !Array.isArray(testQuestions)) {
       return NextResponse.json(
         { error: "Missing required test creation parameters." },
         { status: 400 },
       );
+    }
+
+    // 🛡️ SEC-PATH: Prevent Firebase RTDB path traversal via testId
+    if (!isValidTestId(String(testId))) {
+      return NextResponse.json(
+        { error: "Invalid test identifier format." },
+        { status: 400 },
+      );
+    }
+
+    const metaErr = validatePublishMetadata(testMetadata);
+    if (metaErr) {
+      return NextResponse.json({ error: metaErr }, { status: 400 });
+    }
+
+    if (
+      testQuestions.length === 0 ||
+      testQuestions.length > MAX_QUESTIONS_PER_TEST
+    ) {
+      return NextResponse.json(
+        {
+          error: `Test must contain between 1 and ${MAX_QUESTIONS_PER_TEST} questions.`,
+        },
+        { status: 400 },
+      );
+    }
+
+    for (let i = 0; i < testQuestions.length; i++) {
+      const qErr = validateQuestionItem(testQuestions[i], i);
+      if (qErr) {
+        return NextResponse.json({ error: qErr }, { status: 400 });
+      }
     }
 
     // 🛡️ SEC-02 FIX: Prevent Exam Overwriting / Hijacking
@@ -142,9 +197,10 @@ export async function POST(req) {
       testTokenType = finalUser.last_deducted_type || "free";
     }
 
-    // Attach true token type to metadata (Server overriding client payload just in case)
+    // Attach true token type & ownership to metadata (Server overriding client payload)
     testMetadata.tokenType = testTokenType;
     testMetadata.creatorUid = uid;
+    testMetadata.isLocal = false;
 
     // 3. ATOMIC EXAM PERSISTENCE (WITH ROLLBACK REVERSAL ON DATABASE FAILURE)
     try {

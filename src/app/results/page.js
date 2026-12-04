@@ -1,10 +1,19 @@
 // src/app/results/page.js
 "use client";
-import { useState, useMemo } from "react";
+import { useState, useMemo, useEffect, useRef } from "react";
 import { useAuth } from "../../context/AuthContext";
 import { useRouter } from "next/navigation";
 import { database } from "../../lib/firebase";
 import { ref, get, query, orderByChild, equalTo } from "firebase/database";
+import {
+  beginSync,
+  endSync,
+  getSwrCache,
+  setSwrCache,
+  readRouteUiState,
+  writeRouteUiState,
+  useSilentRefreshHandler,
+} from "../../lib/silentCache";
 
 export default function GlobalLeaderboard() {
   const { currentUser, userRole, loading: authLoading } = useAuth();
@@ -19,53 +28,34 @@ export default function GlobalLeaderboard() {
   // P1 FIX: Client-side pagination state to prevent DOM explosion at scale
   const [currentPage, setCurrentPage] = useState(1);
   const pageSize = 50;
+  const restoredResultsRef = useRef(false);
 
-  if (authLoading) {
-    return (
-      <div className="flex flex-col items-center justify-center min-h-[60vh]">
-        <div className="spinner w-10 h-10 border-4 mb-4"></div>
-        <div className="text-slate-500 font-bold">Authenticating Vault...</div>
-      </div>
-    );
-  }
-
-  if (!currentUser || (userRole !== "examiner" && userRole !== "admin")) {
-    return (
-      <div className="flex flex-col items-center justify-center min-h-[60vh] text-center px-4">
-        <div className="w-20 h-20 bg-rose-50 text-rose-500 rounded-full flex items-center justify-center mb-6 shadow-inner">
-          <i className="ti ti-shield-x text-5xl"></i>
-        </div>
-        <h2 className="text-2xl font-black text-slate-800 mb-2">
-          Access Denied
-        </h2>
-        <p className="text-slate-500 font-medium mb-8">
-          Only authorized examiners can access the Global Leaderboard.
-        </p>
-        <button
-          className="px-8 py-3.5 bg-blue-600 hover:bg-blue-700 text-white font-bold rounded-xl shadow-md transition-all active:scale-95"
-          onClick={() => router.push("/")}
-        >
-          Return to Dashboard
-        </button>
-      </div>
-    );
-  }
-
-  const handleSearch = async () => {
-    setErrorMsg("");
-    setSearchedTest(null);
-    setLeaderboardData([]);
-    setCurrentPage(1);
-
-    // P3 FIX: Strip all whitespace on input
-    const cleanCode = searchCode.replace(/\s+/g, "").toUpperCase();
+  const runSearch = async (overrideCode = null, { silent = false } = {}) => {
+    const rawInput = overrideCode !== null ? overrideCode : searchCode;
+    const cleanCode = String(rawInput || "").replace(/\s+/g, "").toUpperCase();
 
     if (!cleanCode) {
-      setErrorMsg("Please enter a valid 6-digit test code.");
+      if (!silent) setErrorMsg("Please enter a valid 6-digit test code.");
       return;
     }
 
-    setIsSearching(true);
+    if (!silent) {
+      setErrorMsg("");
+      const cachedRes = currentUser?.uid
+        ? getSwrCache(currentUser.uid, `results_lookup::${cleanCode}`)
+        : null;
+      if (cachedRes) {
+        setSearchedTest(cachedRes.searchedTest);
+        setLeaderboardData(cachedRes.leaderboardData);
+      } else {
+        setSearchedTest(null);
+        setLeaderboardData([]);
+        setCurrentPage(1);
+        setIsSearching(true);
+      }
+    }
+    beginSync("examiner_results");
+
     try {
       let testMeta = null;
       let isSplit = false;
@@ -82,7 +72,6 @@ export default function GlobalLeaderboard() {
         testMeta = Object.values(metaSnap.val())[0];
         isSplit = true;
       } else {
-        // Fallback to legacy structure
         const oldQ = query(
           ref(database, "tests"),
           orderByChild("code"),
@@ -96,17 +85,15 @@ export default function GlobalLeaderboard() {
       }
 
       if (!testMeta) {
-        setErrorMsg("No active test found with this code.");
-        setIsSearching(false);
+        if (!silent) setErrorMsg("No active test found with this code.");
         return;
       }
 
       // 🔒 P0 SECURITY FIX: Check authorization BEFORE querying or transmitting submissions over the network!
-      if (testMeta.creatorUid !== currentUser.uid && userRole !== "admin") {
+      if (testMeta.creatorUid !== currentUser?.uid && userRole !== "admin") {
         setErrorMsg(
           "Access Denied: You are not authorized to view results for this test code.",
         );
-        setIsSearching(false);
         return;
       }
 
@@ -129,7 +116,6 @@ export default function GlobalLeaderboard() {
           ).filter(Boolean);
         }
       } else {
-        // P2 FIX: Append filter(Boolean) to prevent null pointers in sparse legacy arrays
         const rawSubs = testMeta.submissions || {};
         submissions = (
           Array.isArray(rawSubs)
@@ -147,18 +133,16 @@ export default function GlobalLeaderboard() {
           "Test found, but no students have submitted their exams yet.",
         );
         setSearchedTest(testMeta);
-        setIsSearching(false);
+        setLeaderboardData([]);
         return;
       }
 
       // 3. Process and Sort Gamified Leaderboard with Deterministic Multi-Factor Tie-Breaking
       const sortedSubs = [...submissions].sort((a, b) => {
-        // Criterion 1: Highest Total Score
         const scoreA = Number(a.score) || 0;
         const scoreB = Number(b.score) || 0;
         if (scoreB !== scoreA) return scoreB - scoreA;
 
-        // Criterion 2: Highest Accuracy (Fewest incorrect answers)
         const corrA = Number(a.correct) || 0;
         const wrngA = Number(a.wrong) || 0;
         const accA = corrA + wrngA > 0 ? corrA / (corrA + wrngA) : 0;
@@ -169,12 +153,10 @@ export default function GlobalLeaderboard() {
 
         if (accB !== accA) return accB - accA;
 
-        // Criterion 3: Earliest Completion Timestamp (Fastest student wins tie)
         const timeA = Number(a.timestamp) || 0;
         const timeB = Number(b.timestamp) || 0;
         if (timeA && timeB && timeA !== timeB) return timeA - timeB;
 
-        // Criterion 4: Deterministic Alphabetical Tie-break on Name
         return (a.name || "").localeCompare(b.name || "");
       });
 
@@ -215,13 +197,96 @@ export default function GlobalLeaderboard() {
 
       setSearchedTest(testMeta);
       setLeaderboardData(gamifiedData);
+      if (currentUser?.uid) {
+        setSwrCache(
+          currentUser.uid,
+          `results_lookup::${cleanCode}`,
+          { searchedTest: testMeta, leaderboardData: gamifiedData },
+          5 * 60 * 1000,
+        );
+        writeRouteUiState(`examiner_results::${currentUser.uid}`, {
+          searchCode: cleanCode,
+          currentPage: silent ? currentPage : 1,
+        });
+      }
     } catch (error) {
       console.error("Leaderboard Search Error:", error);
-      setErrorMsg("Failed to fetch global results. Please try again.");
+      if (!silent) setErrorMsg("Failed to fetch global results. Please try again.");
     } finally {
       setIsSearching(false);
+      endSync("examiner_results", true);
     }
   };
+
+  const handleSearch = () => runSearch(null, { silent: false });
+
+  // Restore last searched code + SWR leaderboard across reload
+  useEffect(() => {
+    if (!currentUser?.uid || restoredResultsRef.current) return;
+    if (userRole !== "examiner" && userRole !== "admin") return;
+    restoredResultsRef.current = true;
+    const saved = readRouteUiState(`examiner_results::${currentUser.uid}`);
+    if (saved?.searchCode) {
+      Promise.resolve().then(() => {
+        setSearchCode(saved.searchCode);
+        if (saved.currentPage) setCurrentPage(saved.currentPage);
+        runSearch(saved.searchCode, { silent: false });
+      });
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [currentUser?.uid, userRole]);
+
+  useEffect(() => {
+    if (!currentUser?.uid || !searchedTest?.code) return;
+    writeRouteUiState(`examiner_results::${currentUser.uid}`, {
+      searchCode: searchedTest.code,
+      currentPage,
+    });
+  }, [currentUser?.uid, searchedTest?.code, currentPage]);
+
+  useSilentRefreshHandler("examiner_results", async () => {
+    if (searchedTest?.code) {
+      await runSearch(searchedTest.code, { silent: true });
+    }
+  });
+
+  // P1 FIX: Slice paginated rows for scalable rendering (declared above early returns for Rules of Hooks)
+  const totalPages = Math.ceil(leaderboardData.length / pageSize) || 1;
+  const paginatedData = useMemo(() => {
+    const start = (currentPage - 1) * pageSize;
+    return leaderboardData.slice(start, start + pageSize);
+  }, [leaderboardData, currentPage, pageSize]);
+
+  if (authLoading) {
+    return (
+      <div className="flex flex-col items-center justify-center min-h-[60vh]">
+        <div className="spinner w-10 h-10 border-4 mb-4"></div>
+        <div className="text-slate-500 font-bold">Authenticating Vault...</div>
+      </div>
+    );
+  }
+
+  if (!currentUser || (userRole !== "examiner" && userRole !== "admin")) {
+    return (
+      <div className="flex flex-col items-center justify-center min-h-[60vh] text-center px-4">
+        <div className="w-20 h-20 bg-rose-50 text-rose-500 rounded-full flex items-center justify-center mb-6 shadow-inner">
+          <i className="ti ti-shield-x text-5xl"></i>
+        </div>
+        <h2 className="text-2xl font-black text-slate-800 mb-2">
+          Access Denied
+        </h2>
+        <p className="text-slate-500 font-medium mb-8">
+          Only authorized examiners can access the Global Leaderboard.
+        </p>
+        <button
+          className="px-8 py-3.5 bg-blue-600 hover:bg-blue-700 text-white font-bold rounded-xl shadow-md transition-all active:scale-95"
+          onClick={() => router.push("/")}
+        >
+          Return to Dashboard
+        </button>
+      </div>
+    );
+  }
 
   const exportLeaderboard = () => {
     if (!leaderboardData.length || !searchedTest) return;
@@ -260,13 +325,6 @@ export default function GlobalLeaderboard() {
     link.click();
     URL.revokeObjectURL(url);
   };
-
-  // P1 FIX: Slice paginated rows for scalable rendering
-  const totalPages = Math.ceil(leaderboardData.length / pageSize) || 1;
-  const paginatedData = useMemo(() => {
-    const start = (currentPage - 1) * pageSize;
-    return leaderboardData.slice(start, start + pageSize);
-  }, [leaderboardData, currentPage, pageSize]);
 
   return (
     <div className="w-full max-w-[1100px] mx-auto px-4 sm:px-6 py-8 animate-[fadeIn_0.4s_ease]">

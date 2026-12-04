@@ -1,6 +1,6 @@
 // src/app/student/radar/page.js
 "use client";
-import { useState, useEffect, useCallback } from "react";
+import { useState, useEffect, useCallback, useRef } from "react";
 import { useAuth } from "../../../context/AuthContext";
 import { useRouter } from "next/navigation";
 import { database, auth } from "../../../lib/firebase";
@@ -13,6 +13,16 @@ import {
   equalTo,
   runTransaction,
 } from "firebase/database";
+import {
+  beginSync,
+  endSync,
+  getSwrCache,
+  setSwrCache,
+  hasCollectionChanged,
+  readRouteUiState,
+  writeRouteUiState,
+  useSilentRefreshHandler,
+} from "../../../lib/silentCache";
 
 export default function EducatorRadar() {
   const { currentUser, loading: authLoading } = useAuth();
@@ -32,78 +42,162 @@ export default function EducatorRadar() {
   const [searchResult, setSearchResult] = useState(null);
   const [isSearching, setIsSearching] = useState(false);
   const [sysAlert, setSysAlert] = useState(null);
+  const radarTestsRef = useRef(allRadarTests);
+  const radarUiHydratedRef = useRef(false);
 
   useEffect(() => {
-    setIsMounted(true);
+    radarTestsRef.current = allRadarTests;
+  }, [allRadarTests]);
+
+  useEffect(() => {
+    Promise.resolve().then(() => setIsMounted(true));
   }, []);
 
-  const fetchRadarData = useCallback(async () => {
-    if (!currentUser?.uid) return;
-    setIsFetching(true);
-    try {
-      const studentSnap = await get(
-        ref(database, `users/${currentUser.uid}/followed`),
-      );
-      const followedList = studentSnap.val() || [];
-      setFollowedEducators(followedList);
-
-      if (followedList.length === 0) {
-        setEducatorProfiles([]);
-        setAllRadarTests([]);
-        setIsFetching(false);
-        return;
+  const fetchRadarData = useCallback(
+    async ({ silent = false } = {}) => {
+      if (!currentUser?.uid) return;
+      const uid = currentUser.uid;
+      if (!silent && radarTestsRef.current.length === 0) {
+        setIsFetching(true);
       }
+      beginSync("student_radar");
+      try {
+        const studentSnap = await get(ref(database, `users/${uid}/followed`));
+        const followedList = studentSnap.val() || [];
+        setFollowedEducators(followedList);
 
-      // Fetch ONLY followed educators concurrently
-      const profilePromises = followedList.map(async (uid) => {
-        const uSnap = await get(ref(database, `users/${uid}`));
-        if (uSnap.exists()) {
-          const u = uSnap.val();
-          return {
-            uid,
-            name: u.name || "Educator",
-            code: u.examinerId || u.rollNo || u.examinerCode || "N/A",
-            email: u.email,
-          };
+        if (followedList.length === 0) {
+          setEducatorProfiles([]);
+          setAllRadarTests([]);
+          setSwrCache(uid, "student_radar", {
+            followedEducators: [],
+            educatorProfiles: [],
+            allRadarTests: [],
+          });
+          return;
         }
-        return null;
-      });
 
-      const resolvedProfiles = await Promise.all(profilePromises);
-      setEducatorProfiles(resolvedProfiles.filter(Boolean));
+        // Fetch ONLY followed educators concurrently
+        const profilePromises = followedList.map(async (fUid) => {
+          const uSnap = await get(ref(database, `users/${fUid}`));
+          if (uSnap.exists()) {
+            const u = uSnap.val();
+            return {
+              uid: fUid,
+              name: u.name || "Educator",
+              code: u.examinerId || u.rollNo || u.examinerCode || "N/A",
+              email: u.email,
+            };
+          }
+          return null;
+        });
 
-      // Secure Server-Side Radar API
-      const token = auth.currentUser
-        ? await auth.currentUser.getIdToken(true)
-        : "";
+        const resolvedProfiles = (await Promise.all(profilePromises)).filter(
+          Boolean,
+        );
+        setEducatorProfiles(resolvedProfiles);
 
-      const res = await fetch("/api/exam/radar", {
-        method: "POST",
-        headers: {
-          "Content-Type": "application/json",
-          ...(token ? { Authorization: `Bearer ${token}` } : {}),
-        },
-        body: JSON.stringify({ followedList }),
-      });
+        const token = auth.currentUser
+          ? await auth.currentUser.getIdToken(true)
+          : "";
 
-      if (res.ok) {
-        const data = await res.json();
-        setAllRadarTests(data.feed || []);
-      } else {
-        setAllRadarTests([]);
+        const res = await fetch("/api/exam/radar", {
+          method: "POST",
+          headers: {
+            "Content-Type": "application/json",
+            ...(token ? { Authorization: `Bearer ${token}` } : {}),
+          },
+          body: JSON.stringify({ followedList }),
+        });
+
+        let freshFeed = [];
+        if (res.ok) {
+          const data = await res.json();
+          freshFeed = data.feed || [];
+        }
+
+        const radarFp = (t) =>
+          `${t?.id ?? t?.code ?? ""}|${t?.title ?? ""}|${t?.openDate ?? ""}|${t?.expiryDate ?? ""}|${t?.isActive !== false}`;
+        if (
+          hasCollectionChanged(radarTestsRef.current, freshFeed, radarFp) ||
+          freshFeed.length === 0
+        ) {
+          setAllRadarTests(freshFeed);
+        }
+
+        setSwrCache(uid, "student_radar", {
+          followedEducators: followedList,
+          educatorProfiles: resolvedProfiles,
+          allRadarTests: freshFeed,
+        });
+      } catch (error) {
+        console.error("Radar Fetch Error:", error);
+      } finally {
+        setIsFetching(false);
+        endSync("student_radar", true);
       }
-    } catch (error) {
-      console.error("Radar Fetch Error:", error);
-    } finally {
-      setIsFetching(false);
-    }
-  }, [currentUser]);
+    },
+    [currentUser],
+  );
 
   useEffect(() => {
-    if (isMounted && !authLoading && currentUser) {
-      fetchRadarData();
+    if (!isMounted || authLoading || !currentUser?.uid) return;
+    let cancelled = false;
+    const uid = currentUser.uid;
+
+    Promise.resolve().then(() => {
+      if (cancelled) return;
+      const savedUi = readRouteUiState(`student_radar::${uid}`);
+      if (savedUi) {
+        if (savedUi.activeTeacher !== undefined) {
+          setActiveTeacher(savedUi.activeTeacher);
+        }
+        if (savedUi.statusTab) setStatusTab(savedUi.statusTab);
+        if (Number.isFinite(savedUi.scrollY) && savedUi.scrollY > 0) {
+          requestAnimationFrame(() =>
+            window.scrollTo({ top: savedUi.scrollY, behavior: "instant" }),
+          );
+        }
+      }
+      radarUiHydratedRef.current = true;
+
+      const cached = getSwrCache(uid, "student_radar");
+      if (cached) {
+        if (Array.isArray(cached.followedEducators)) {
+          setFollowedEducators(cached.followedEducators);
+        }
+        if (Array.isArray(cached.educatorProfiles)) {
+          setEducatorProfiles(cached.educatorProfiles);
+        }
+        if (Array.isArray(cached.allRadarTests)) {
+          setAllRadarTests(cached.allRadarTests);
+        }
+        setIsFetching(false);
+        fetchRadarData({ silent: true });
+      } else {
+        fetchRadarData({ silent: false });
+      }
+    });
+
+    return () => {
+      cancelled = true;
+    };
+  }, [isMounted, authLoading, currentUser?.uid, fetchRadarData]);
+
+  useEffect(() => {
+    if (!currentUser?.uid || !radarUiHydratedRef.current) return;
+    writeRouteUiState(`student_radar::${currentUser.uid}`, {
+      activeTeacher,
+      statusTab,
+      scrollY: typeof window !== "undefined" ? window.scrollY : 0,
+    });
+  }, [currentUser?.uid, activeTeacher, statusTab]);
+
+  useSilentRefreshHandler("student_radar", async () => {
+    if (currentUser?.uid) {
+      await fetchRadarData({ silent: true });
     }
-  }, [isMounted, authLoading, currentUser, fetchRadarData]);
+  });
 
   const handleSearchEducator = async () => {
     if (!searchId.trim()) return;

@@ -1,10 +1,37 @@
 // src/lib/sanitizeSvg.js
-// High-performance DOM-tree SVG Sanitizer (OWASP Top 10 / CWE-79 defense)
-// Strips executable scripts, foreignObjects, event handlers, and malicious URIs while preserving scientific diagrams.
+// Hardened DOM-tree SVG Sanitizer (OWASP Top 10 / CWE-79 defense)
+// Case-insensitive tag stripping, SMIL/style/external-ref blocking, and URI validation.
+
+const BANNED_SVG_TAGS = new Set([
+  "script",
+  "iframe",
+  "object",
+  "embed",
+  "link",
+  "foreignobject",
+  "meta",
+  "base",
+  "style",
+  "animate",
+  "animatemotion",
+  "animatetransform",
+  "animatecolor",
+  "set",
+  "mpath",
+  "use",
+  "handler",
+  "listener",
+  "audio",
+  "video",
+  "canvas",
+]);
 
 export function sanitizeSvg(rawSvg) {
   if (!rawSvg || typeof rawSvg !== "string") return "";
-  if (typeof window === "undefined") return rawSvg; // Safe for SSR pass-through
+  // Never emit unsanitized SVG markup during SSR
+  if (typeof window === "undefined" || typeof DOMParser === "undefined") {
+    return "";
+  }
 
   try {
     const trimmed = rawSvg.trim();
@@ -13,49 +40,63 @@ export function sanitizeSvg(rawSvg) {
     const parser = new DOMParser();
     const doc = parser.parseFromString(trimmed, "image/svg+xml");
 
-    // If parser encountered malformed XML syntax error, abort safely
-    if (doc.querySelector("parsererror")) {
+    if (doc.querySelector("parsererror") || !doc.documentElement) {
       return "";
     }
 
-    // 1. Remove dangerous executable tags
-    const bannedTags = [
-      "script",
-      "iframe",
-      "object",
-      "embed",
-      "link",
-      "foreignObject",
-      "meta",
-      "base",
-    ];
-    bannedTags.forEach((tag) => {
-      doc.querySelectorAll(tag).forEach((el) => el.remove());
-    });
+    const rootTag = (
+      doc.documentElement.localName ||
+      doc.documentElement.tagName ||
+      ""
+    ).toLowerCase();
+    if (rootTag !== "svg") return "";
 
-    // 2. Strip event handlers (on*) & dangerous script URIs
-    const allElements = doc.querySelectorAll("*");
-    allElements.forEach((el) => {
-      Array.from(el.attributes).forEach((attr) => {
+    // Traverse all elements case-insensitively (prevents <SCRIPT> / <foreignObject> XML bypass)
+    const allElements = Array.from(doc.querySelectorAll("*"));
+    for (const el of allElements) {
+      const local = (el.localName || el.tagName || "").toLowerCase();
+      if (BANNED_SVG_TAGS.has(local)) {
+        el.remove();
+        continue;
+      }
+
+      for (const attr of Array.from(el.attributes)) {
         const name = attr.name.toLowerCase();
-        const val = attr.value.trim().toLowerCase();
+        const val = attr.value.trim();
+        const lowerVal = val.toLowerCase().replace(/[\s\u0000-\u001F]/g, "");
 
-        // Remove on* event handlers (onload, onerror, onclick, etc.)
         if (name.startsWith("on")) {
           el.removeAttribute(attr.name);
-          return;
+          continue;
         }
 
-        // Remove dangerous scheme URIs
+        // Strip inline style CSS attacks (url(), expression(), @import)
         if (
-          val.startsWith("javascript:") ||
-          val.startsWith("vbscript:") ||
-          (val.startsWith("data:") && !val.startsWith("data:image/"))
+          name === "style" &&
+          /(?:url\s*\(|expression\s*\(|@import|javascript:|vbscript:)/i.test(val)
+        ) {
+          el.removeAttribute(attr.name);
+          continue;
+        }
+
+        // Only allow internal fragment references (#id) for href/xlink:href
+        if (name === "href" || name === "xlink:href" || name.endsWith(":href")) {
+          if (!/^#[a-zA-Z_][\w:-]*$/.test(val)) {
+            el.removeAttribute(attr.name);
+          }
+          continue;
+        }
+
+        if (
+          lowerVal.startsWith("javascript:") ||
+          lowerVal.startsWith("vbscript:") ||
+          (lowerVal.startsWith("data:") &&
+            !/^data:image\/(png|jpeg|jpg|webp|gif);base64,/i.test(lowerVal))
         ) {
           el.removeAttribute(attr.name);
         }
-      });
-    });
+      }
+    }
 
     return new XMLSerializer().serializeToString(doc.documentElement);
   } catch (err) {

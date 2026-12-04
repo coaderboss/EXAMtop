@@ -1,75 +1,234 @@
 // src/context/DataContext.js
 "use client";
-import { createContext, useContext, useState } from "react";
+import {
+  createContext,
+  useCallback,
+  useContext,
+  useEffect,
+  useRef,
+  useState,
+} from "react";
 import { database } from "../lib/firebase";
-import { ref, get, query, orderByChild, equalTo } from "firebase/database";
+import {
+  ref,
+  get,
+  onValue,
+  query,
+  orderByChild,
+  equalTo,
+} from "firebase/database";
+import { useAuth } from "./AuthContext";
+import {
+  beginSync,
+  endSync,
+  getSwrCache,
+  setSwrCache,
+  hasCollectionChanged,
+  runCoalesced,
+  broadcastCacheInvalidation,
+  useSilentRefreshHandler,
+} from "../lib/silentCache";
 
 const DataContext = createContext();
 
+const examinerInflightFetches = new Map();
+
+const testFingerprint = (t) =>
+  `${t?.id ?? ""}|${t?.title ?? ""}|${t?.submissionCount ?? 0}|${Boolean(t?.released)}|${t?.isActive !== false}|${t?.totalMarks ?? ""}|${t?.questionCount ?? 0}|${t?.resultVis ?? ""}|${t?.radarVisible ? 1 : 0}|${t?.expiryDate ?? ""}`;
+
+function normalizeLegacyTests(list) {
+  return list.map((t) => {
+    if (t.submissions && !Array.isArray(t.submissions)) {
+      return { ...t, submissions: Object.values(t.submissions).filter(Boolean) };
+    }
+    if (!t.submissions) {
+      return { ...t, submissions: [] };
+    }
+    return t;
+  });
+}
+
+function mergeExaminerTests(newTests, oldTests) {
+  // Priority order: newTests (tests_metadata) override legacy entries cleanly via O(N) Map
+  const byId = new Map();
+  for (let i = 0; i < oldTests.length; i++) {
+    const item = oldTests[i];
+    if (item?.id) byId.set(item.id, item);
+  }
+  for (let i = 0; i < newTests.length; i++) {
+    const item = newTests[i];
+    if (item?.id) byId.set(item.id, item);
+  }
+  return Array.from(byId.values());
+}
+
 export const DataProvider = ({ children }) => {
+  const { currentUser, userRole } = useAuth();
   const [tests, setTests] = useState([]);
   const [loadingData, setLoadingData] = useState(false);
 
-  // 1. EXAMINER VAULT FETCH (Using Firebase Indexes for High Speed)
-  const fetchMyTests = async (uid) => {
-    if (!uid) return;
-    setLoadingData(true);
-    try {
-      // Naye Architecture se data (Fast Indexed Query)
-      const qMeta = query(
-        ref(database, "tests_metadata"),
-        orderByChild("creatorUid"),
-        equalTo(uid),
-      );
-      const snapMeta = await get(qMeta);
-      let newTests = snapMeta.exists()
-        ? Object.values(snapMeta.val()).filter(Boolean)
-        : [];
+  const testsRef = useRef(tests);
+  const legacyTestsRef = useRef([]);
+  const activeUidRef = useRef(null);
 
-      // Purane Architecture se data (Legacy Support)
-      let oldTests = [];
-      try {
-        const qOld = query(
-          ref(database, "tests"),
-          orderByChild("creatorUid"),
-          equalTo(uid),
-        );
-        const snapOld = await get(qOld);
-        if (snapOld.exists()) {
-          oldTests = Object.values(snapOld.val()).filter(Boolean);
-        }
-      } catch (legacyErr) {
-        console.warn("Legacy tests query bypassed:", legacyErr);
-      }
+  useEffect(() => {
+    testsRef.current = tests;
+  }, [tests]);
 
-      // Purane data ke arrays fix karo
-      oldTests.forEach((t) => {
-        if (t.submissions && !Array.isArray(t.submissions)) {
-          t.submissions = Object.values(t.submissions).filter(Boolean);
-        } else if (!t.submissions) {
-          t.submissions = [];
+  const applyMergedTests = useCallback((uid, merged) => {
+    setSwrCache(uid, "examiner_tests", merged);
+    if (hasCollectionChanged(testsRef.current, merged, testFingerprint)) {
+      setTests(merged);
+    }
+  }, []);
+
+  const performNetworkFetch = useCallback(
+    async (uid, { showBlockingSpinner = false } = {}) => {
+      if (!uid) return [];
+      return runCoalesced(examinerInflightFetches, uid, async () => {
+        if (showBlockingSpinner) setLoadingData(true);
+        beginSync("examiner_tests");
+
+        try {
+          const qMeta = query(
+            ref(database, "tests_metadata"),
+            orderByChild("creatorUid"),
+            equalTo(uid),
+          );
+          const qOld = query(
+            ref(database, "tests"),
+            orderByChild("creatorUid"),
+            equalTo(uid),
+          );
+
+          const [metaRes, oldRes] = await Promise.allSettled([
+            get(qMeta),
+            get(qOld),
+          ]);
+
+          const newTests =
+            metaRes.status === "fulfilled" && metaRes.value.exists()
+              ? Object.values(metaRes.value.val()).filter(Boolean)
+              : [];
+
+          let oldTests = [];
+          if (oldRes.status === "fulfilled" && oldRes.value.exists()) {
+            oldTests = normalizeLegacyTests(
+              Object.values(oldRes.value.val()).filter(Boolean),
+            );
+          } else if (oldRes.status === "rejected") {
+            console.warn("Legacy tests query bypassed:", oldRes.reason);
+          }
+
+          legacyTestsRef.current = oldTests;
+          const merged = mergeExaminerTests(newTests, oldTests);
+          if (activeUidRef.current === uid) {
+            applyMergedTests(uid, merged);
+          }
+          return merged;
+        } catch (error) {
+          console.error("Error fetching metadata:", error);
+          return testsRef.current;
+        } finally {
+          if (showBlockingSpinner) setLoadingData(false);
+          endSync("examiner_tests", true);
         }
       });
+    },
+    [applyMergedTests],
+  );
 
-      // Merge and Remove Duplicates (Naye database ko priority)
-      const combined = [...newTests, ...oldTests];
-      const uniqueTests = Array.from(
-        new Map(combined.map((t) => [t.id, t])).values(),
-      );
+  // Realtime Firebase subscription + instant SWR hydration for Examiner/Admin accounts
+  useEffect(() => {
+    const uid =
+      currentUser?.uid &&
+      !currentUser.isAnonymous &&
+      (userRole === "examiner" || userRole === "admin")
+        ? currentUser.uid
+        : null;
 
-      setTests(uniqueTests);
-    } catch (error) {
-      console.error("Error fetching metadata:", error);
-    } finally {
-      setLoadingData(false);
+    activeUidRef.current = uid;
+    if (!uid) {
+      let cancelled = false;
+      Promise.resolve().then(() => {
+        if (cancelled) return;
+        legacyTestsRef.current = [];
+        if (testsRef.current.length > 0) setTests([]);
+      });
+      return () => {
+        cancelled = true;
+      };
     }
-  };
+
+    let cancelled = false;
+    Promise.resolve().then(() => {
+      if (cancelled) return;
+      const cached = getSwrCache(uid, "examiner_tests");
+      if (Array.isArray(cached) && cached.length > 0 && testsRef.current.length === 0) {
+        setTests(cached);
+      }
+    });
+
+    const qMeta = query(
+      ref(database, "tests_metadata"),
+      orderByChild("creatorUid"),
+      equalTo(uid),
+    );
+
+    const unsubscribe = onValue(
+      qMeta,
+      (snap) => {
+        if (cancelled || activeUidRef.current !== uid) return;
+        const liveMeta = snap.exists()
+          ? Object.values(snap.val()).filter(Boolean)
+          : [];
+        const merged = mergeExaminerTests(liveMeta, legacyTestsRef.current);
+        applyMergedTests(uid, merged);
+      },
+      (err) => {
+        console.warn("Realtime tests listener warning:", err?.message || err);
+      },
+    );
+
+    return () => {
+      cancelled = true;
+      unsubscribe();
+    };
+  }, [currentUser?.uid, currentUser?.isAnonymous, userRole, applyMergedTests]);
+
+  // 1. EXAMINER VAULT FETCH (SWR Instant Hit + Background Revalidation)
+  const fetchMyTests = useCallback(
+    async (uid, { force = false } = {}) => {
+      if (!uid) return [];
+      activeUidRef.current = uid;
+
+      const cached = !force ? getSwrCache(uid, "examiner_tests") : null;
+      if (Array.isArray(cached) && cached.length > 0) {
+        if (hasCollectionChanged(testsRef.current, cached, testFingerprint)) {
+          setTests(cached);
+        }
+        // Revalidate quietly in background while returning cached snapshot immediately (<1ms)
+        void performNetworkFetch(uid, { showBlockingSpinner: false });
+        return cached;
+      }
+
+      const showSpinner = testsRef.current.length === 0;
+      return performNetworkFetch(uid, { showBlockingSpinner: showSpinner });
+    },
+    [performNetworkFetch],
+  );
+
+  useSilentRefreshHandler("data_context_examiner_tests", async () => {
+    const uid = activeUidRef.current;
+    if (uid) {
+      await performNetworkFetch(uid, { showBlockingSpinner: false });
+    }
+  });
 
   // 🛡️ STUDENT JOIN FETCH (100% Secure: Uses Server-Side Stripping API)
-  const fetchSingleTest = async (code) => {
+  const fetchSingleTest = useCallback(async (code) => {
+    beginSync("fetch_single_test");
     try {
-      // THE FIX: Client ab seedha Firebase ko query nahi karega test_questions ke liye.
-      // Wo sirf Server API ko bulayega, jo Answer Key kaat kar data bhejegi.
       const response = await fetch(
         `/api/exam/fetch?code=${encodeURIComponent(code)}`,
         {
@@ -87,17 +246,44 @@ export const DataProvider = ({ children }) => {
         return null;
       }
 
-      // Safe, stripped data received from Server!
       return data.testObj;
     } catch (error) {
       console.error("Error finding test:", error);
       return null;
+    } finally {
+      endSync("fetch_single_test", true);
     }
-  };
+  }, []);
+
+  const updateTestsState = useCallback((updater) => {
+    const uid = activeUidRef.current;
+    setTests((prev) => {
+      const next = typeof updater === "function" ? updater(prev) : updater;
+      if (uid && Array.isArray(next)) {
+        setSwrCache(uid, "examiner_tests", next);
+        if (hasCollectionChanged(prev, next, testFingerprint)) {
+          queueMicrotask(() => {
+            broadcastCacheInvalidation(
+              uid,
+              ["examiner_tests"],
+              "examiner_tests_updated",
+            );
+          });
+        }
+      }
+      return next;
+    });
+  }, []);
 
   return (
     <DataContext.Provider
-      value={{ tests, setTests, loadingData, fetchMyTests, fetchSingleTest }}
+      value={{
+        tests,
+        setTests: updateTestsState,
+        loadingData,
+        fetchMyTests,
+        fetchSingleTest,
+      }}
     >
       {children}
     </DataContext.Provider>

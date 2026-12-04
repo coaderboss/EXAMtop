@@ -96,7 +96,7 @@ export async function POST(req) {
       if (
         test &&
         followedList.includes(test.creatorUid) &&
-        test.radarVisible === true &&
+        (test.radarVisible === true || test.access === "open") &&
         !test.isDeletedByExaminer
       ) {
         const testExpiry = test.expiryDate || test.closeDate;

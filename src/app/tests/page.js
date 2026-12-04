@@ -10,6 +10,13 @@ import FigureRenderer from "../../components/FigureRenderer";
 import SmilesViewer from "../../components/SmilesViewer";
 import { sanitizeSvg } from "../../lib/sanitizeSvg";
 import { motion, AnimatePresence } from "framer-motion";
+import {
+  beginSync,
+  endSync,
+  readRouteUiState,
+  writeRouteUiState,
+  useSilentRefreshHandler,
+} from "../../lib/silentCache";
 
 // THE MASTER FIX: MathJax React Re-render Protector
 const StaticMath = memo(({ html, isBlock, style, className }) => {
@@ -78,20 +85,6 @@ export default function ManageTests() {
     navigator.clipboard.writeText(code);
     setCopiedCodeId(testId);
     setTimeout(() => setCopiedCodeId(null), 1800);
-  };
-
-  const [copiedRescueId, setCopiedRescueId] = useState(null);
-  const handleCopyRescueLink = (e, code, testId) => {
-    if (e) e.stopPropagation();
-    const link =
-      typeof window !== "undefined"
-        ? code
-          ? `${window.location.origin}/student?code=${code}&rescue=true`
-          : `${window.location.origin}/student?rescue=true`
-        : `https://examitop.com/student?rescue=true`;
-    navigator.clipboard.writeText(link);
-    setCopiedRescueId(testId || code || "universal");
-    setTimeout(() => setCopiedRescueId(null), 2000);
   };
 
   const handleCopyJoinLink = (e, code, testId) => {
@@ -220,19 +213,74 @@ export default function ManageTests() {
     }
   };
 
-  // 1. Fetch Local Tests and Offline Status on Mount
+  // 1. Fetch Local Tests, Filters & Offline Status on Mount
+  const vaultUiHydratedRef = useRef(false);
   useEffect(() => {
     if (typeof window !== "undefined") {
-      const offlineStatus = localStorage.getItem("isOfflineMode") === "true";
-      setIsOffline(offlineStatus);
-      setLocalTests(
-        JSON.parse(localStorage.getItem("examitop_offline_tests") || "[]"),
-      );
-      setIsMounted(true);
+      Promise.resolve().then(() => {
+        const offlineStatus = localStorage.getItem("isOfflineMode") === "true";
+        setIsOffline(offlineStatus);
+        setLocalTests(
+          JSON.parse(localStorage.getItem("examitop_offline_tests") || "[]"),
+        );
+        const savedFilters = readRouteUiState("tests_vault_filters");
+        if (savedFilters) {
+          if (typeof savedFilters.vaultSearchQuery === "string") {
+            setVaultSearchQuery(savedFilters.vaultSearchQuery);
+          }
+          if (savedFilters.sortBy) setSortBy(savedFilters.sortBy);
+          if (savedFilters.vaultStatusTab) {
+            setVaultStatusTab(savedFilters.vaultStatusTab);
+          }
+          if (Number.isInteger(savedFilters.visibleCount)) {
+            setVisibleCount(savedFilters.visibleCount);
+          }
+          if (
+            !sessionStorage.getItem("examitop_activeTestId") &&
+            Number.isFinite(savedFilters.scrollY) &&
+            savedFilters.scrollY > 0
+          ) {
+            requestAnimationFrame(() =>
+              window.scrollTo({ top: savedFilters.scrollY, behavior: "instant" }),
+            );
+          }
+        }
+        vaultUiHydratedRef.current = true;
+        setIsMounted(true);
+      });
     }
   }, []);
 
-  //  THE FIX 1: Sirf apne tests fetch karo (With Anti-Flicker Logic)
+  // Persist Vault filter & scroll state across reload
+  useEffect(() => {
+    if (!vaultUiHydratedRef.current) return;
+    writeRouteUiState("tests_vault_filters", {
+      vaultSearchQuery,
+      sortBy,
+      vaultStatusTab,
+      visibleCount,
+      scrollY:
+        typeof window !== "undefined" && !selectedTest ? window.scrollY : 0,
+    });
+  }, [vaultSearchQuery, sortBy, vaultStatusTab, visibleCount, selectedTest]);
+
+  useEffect(() => {
+    if (typeof window === "undefined") return undefined;
+    const onHide = () => {
+      if (!vaultUiHydratedRef.current) return;
+      writeRouteUiState("tests_vault_filters", {
+        vaultSearchQuery,
+        sortBy,
+        vaultStatusTab,
+        visibleCount,
+        scrollY: !selectedTest ? window.scrollY : 0,
+      });
+    };
+    window.addEventListener("pagehide", onHide);
+    return () => window.removeEventListener("pagehide", onHide);
+  }, [vaultSearchQuery, sortBy, vaultStatusTab, visibleCount, selectedTest]);
+
+  //  THE FIX 1: Sirf apne tests fetch karo (With Anti-Flicker SWR Logic)
   useEffect(() => {
     if (
       isMounted &&
@@ -240,11 +288,15 @@ export default function ManageTests() {
       currentUser?.uid &&
       (userRole === "examiner" || userRole === "admin")
     ) {
+      if (tests.length > 0) {
+        Promise.resolve().then(() => setIsInitialLoad(false));
+      }
       fetchMyTests(currentUser.uid).finally(() => setIsInitialLoad(false));
     } else if (isMounted) {
-      setIsInitialLoad(false);
+      Promise.resolve().then(() => setIsInitialLoad(false));
     }
-  }, [isMounted, isOffline, currentUser, userRole]);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [isMounted, isOffline, currentUser?.uid, userRole]);
 
   useEffect(() => {
     if (typeof window === "undefined") return;
@@ -568,11 +620,56 @@ export default function ManageTests() {
     }
   }, [currentUser, userRole]);
 
-  //  FIX 1: Premium Skeleton Loader (Replaces the boring spinner)
+  useSilentRefreshHandler("vault_page_silent_sync", async () => {
+    if (isOffline || !currentUser?.uid) return;
+    beginSync("vault_page");
+    try {
+      const tasks = [];
+      if (userRole === "examiner" || userRole === "admin") {
+        tasks.push(
+          get(ref(database, `users/${currentUser.uid}`)).then((snap) => {
+            if (snap.exists()) {
+              setFollowerCount(snap.val().followerCount || 0);
+            }
+          }),
+        );
+      }
+      if (selectedTest?.id && !selectedTest.isLocal) {
+        tasks.push(
+          get(ref(database, `live_sessions/${selectedTest.id}`)).then((snap) => {
+            setLiveCount(snap.exists() ? Object.keys(snap.val()).length : 0);
+          }),
+        );
+        if (selectedTest.isSubsLoaded) {
+          tasks.push(
+            get(ref(database, `test_submissions/${selectedTest.id}`)).then(
+              (sSnap) => {
+                if (sSnap.exists() && sSnap.val().submissions) {
+                  const subData = sSnap.val().submissions;
+                  const freshSubs = Object.keys(subData)
+                    .map((k) => ({ ...subData[k], fbKey: k }))
+                    .filter(Boolean);
+                  setSelectedTest((prev) => {
+                    if (!prev || prev.id !== selectedTest.id) return prev;
+                    return { ...prev, submissions: freshSubs, isSubsLoaded: true };
+                  });
+                }
+              },
+            ),
+          );
+        }
+      }
+      await Promise.allSettled(tasks);
+    } finally {
+      endSync("vault_page", true);
+    }
+  });
+
+  //  FIX 1: Instant SWR Render when cached tests exist; Skeleton only on empty first load
   if (
     authLoading ||
-    !isMounted ||
-    (!isOffline && (loadingData || isInitialLoad))
+    (!isMounted && tests.length === 0) ||
+    (!isOffline && tests.length === 0 && (loadingData || isInitialLoad))
   ) {
     return (
       <div
@@ -1638,7 +1735,10 @@ export default function ManageTests() {
     setEditSettingsData({
       duration: selectedTest.duration || 60,
       negMarking: selectedTest.negMarking || 0,
-      resultVis: selectedTest.resultVis || "manual",
+      resultVis:
+        selectedTest.resultVis === "hidden"
+          ? "manual"
+          : selectedTest.resultVis || "manual",
       resultPublishTime: selectedTest.resultPublishTime || "",
       radarVisible: selectedTest.radarVisible || false,
       radarNote: selectedTest.radarNote || "",
@@ -3617,32 +3717,6 @@ export default function ManageTests() {
                           </span>
                         </button>
 
-                        {/* 1-Click Auto-Rescue URL Copy */}
-                        <button
-                          onClick={(e) =>
-                            handleCopyRescueLink(
-                              e,
-                              selectedTest.code,
-                              selectedTest.id,
-                            )
-                          }
-                          className="inline-flex items-center gap-1 text-[11px] bg-amber-50 hover:bg-amber-100 text-amber-900 px-2.5 py-0.5 rounded-md border border-amber-200/80 font-bold transition-all cursor-pointer active:scale-95 shadow-2xs"
-                          title="Copy Emergency Auto-Rescue link for stuck exams"
-                        >
-                          <i
-                            className={`ti ${
-                              copiedRescueId === selectedTest.id
-                                ? "ti-check text-emerald-600"
-                                : "ti-lifebuoy text-amber-600"
-                            } text-xs`}
-                          ></i>
-                          <span>
-                            {copiedRescueId === selectedTest.id
-                              ? "Rescue Copied! ✓"
-                              : "Auto-Rescue Link"}
-                          </span>
-                        </button>
-
                         <span className="text-slate-300 hidden sm:inline">
                           •
                         </span>
@@ -4848,7 +4922,8 @@ export default function ManageTests() {
                           </div>
                           <p className="text-xs text-slate-500 font-medium mt-0.5 m-0">
                             {!selectedTest.released &&
-                            selectedTest.resultVis === "manual"
+                            (selectedTest.resultVis === "manual" ||
+                              selectedTest.resultVis === "hidden")
                               ? "Results are held privately until you choose to publish them."
                               : selectedTest.resultVis === "scheduled" &&
                                 !selectedTest.released
@@ -4869,7 +4944,8 @@ export default function ManageTests() {
 
                       <div className="w-full sm:w-auto shrink-0">
                         {!selectedTest.released &&
-                        selectedTest.resultVis === "manual" ? (
+                        (selectedTest.resultVis === "manual" ||
+                          selectedTest.resultVis === "hidden") ? (
                           <motion.button
                             whileHover={{ scale: 1.02 }}
                             whileTap={{ scale: 0.96 }}
