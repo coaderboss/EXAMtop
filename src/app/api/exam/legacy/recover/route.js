@@ -1,13 +1,27 @@
 import { NextResponse } from "next/server";
 import { adminDb, adminAuth } from "../../../../../lib/firebaseAdmin";
+import { coalesceCachedFetch } from "../../../../../lib/serverExamCache";
 
 export const dynamic = "force-dynamic";
 
-async function handleRecovery(testId, legacyKey, req) {
+async function handleRecovery(rawTestId, rawLegacyKey, req) {
+  const testId = rawTestId ? String(rawTestId).trim() : "";
+  const legacyKey = rawLegacyKey ? String(rawLegacyKey).trim() : "";
+
   if (!testId && !legacyKey) {
     return {
       success: false,
       message: "Missing testId or legacyKey.",
+      status: 400,
+    };
+  }
+  if (
+    (testId && /[.#$[\]/]/.test(testId)) ||
+    (legacyKey && /[.#$[\]/]/.test(legacyKey))
+  ) {
+    return {
+      success: false,
+      message: "Invalid test identifier.",
       status: 400,
     };
   }
@@ -145,9 +159,18 @@ async function handleRecovery(testId, legacyKey, req) {
       };
     }
 
-    const splitQSnap = await adminDb.ref(`test_questions/${testId}`).once("value");
-    if (splitQSnap.exists()) {
-      const rawQuestions = splitQSnap.val().questions || [];
+    const rawQuestions = await coalesceCachedFetch(
+      `split_questions:${testId}`,
+      20_000,
+      async () => {
+        const splitQSnap = await adminDb
+          .ref(`test_questions/${testId}`)
+          .once("value");
+        return splitQSnap.exists() ? splitQSnap.val().questions || [] : [];
+      },
+    );
+
+    if (Array.isArray(rawQuestions) && rawQuestions.length > 0) {
       const questions = canViewAnswers
         ? rawQuestions
         : rawQuestions.map(({ correct, correctInt, explanation, ...safeQ }) => safeQ);
@@ -242,6 +265,11 @@ async function handleRecovery(testId, legacyKey, req) {
       testData.publishResults === "published" ||
       testData.publishMode === "instant" ||
       testData.resultsPublished === true ||
+      testData.released === true ||
+      testData.resultVis === "instant" ||
+      (testData.resultVis === "scheduled" &&
+        testData.resultPublishTime &&
+        Date.now() >= new Date(testData.resultPublishTime).getTime()) ||
       testData.status === "published";
 
     const canViewLegacyAnswers = hasFullAccess || (isResultsPublished && hasLegacySubmitted);
@@ -270,7 +298,10 @@ export async function POST(req) {
   try {
     const body = await req.json();
     const result = await handleRecovery(body.testId, body.legacyKey, req);
-    return NextResponse.json(result, { status: result.status });
+    return NextResponse.json(result, {
+      status: result.status,
+      headers: { "Cache-Control": "no-store" },
+    });
   } catch (error) {
     return NextResponse.json(
       { success: false, message: "Server Error recovering data." },
@@ -287,7 +318,10 @@ export async function GET(req) {
       searchParams.get("legacyKey"),
       req,
     );
-    return NextResponse.json(result, { status: result.status });
+    return NextResponse.json(result, {
+      status: result.status,
+      headers: { "Cache-Control": "no-store" },
+    });
   } catch (error) {
     return NextResponse.json(
       { success: false, message: "Server Error recovering data." },

@@ -1,6 +1,7 @@
 import { NextResponse } from "next/server";
 import { adminDb } from "../../../../../lib/firebaseAdmin";
 import { verifyTestOwnerOrAdmin } from "../../../../../lib/authGuard";
+import { invalidateServerExamCache } from "../../../../../lib/serverExamCache";
 
 export const dynamic = "force-dynamic";
 
@@ -47,6 +48,8 @@ export async function POST(req) {
     } else {
       updates[`test_submissions/${testId}/submissions/${targetSubKey}`] =
         cleanSub;
+      updates[`test_submissions/${testId}/score_index/${targetSubKey}`] =
+        Number(cleanSub.score ?? 0);
     }
 
     // 2. Update in Student's Personal Ledger (user_submissions)
@@ -99,6 +102,7 @@ export async function POST(req) {
     }
 
     await adminDb.ref().update(updates);
+    invalidateServerExamCache(`leaderboard_bundle:${testId}`);
 
     return NextResponse.json({
       success: true,

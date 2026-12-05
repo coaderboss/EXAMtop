@@ -1,6 +1,7 @@
 import { NextResponse } from "next/server";
 import { adminDb } from "../../../../../lib/firebaseAdmin";
 import { verifyTestOwnerOrAdmin } from "../../../../../lib/authGuard";
+import { invalidateServerExamCache } from "../../../../../lib/serverExamCache";
 
 export const dynamic = "force-dynamic";
 
@@ -55,6 +56,9 @@ export async function POST(req) {
         updates[`tests/${activeLegacyKey}/submissions/${targetKey}`] = sub;
       } else {
         updates[`test_submissions/${testId}/submissions/${targetKey}`] = sub;
+        updates[`test_submissions/${testId}/score_index/${targetKey}`] = Number(
+          sub.score ?? 0,
+        );
       }
 
       // 2. Update in Student Receipt (user_submissions)
@@ -111,6 +115,7 @@ export async function POST(req) {
       );
       await adminDb.ref().update(chunk);
     }
+    invalidateServerExamCache(`leaderboard_bundle:${testId}`);
 
     return NextResponse.json({
       success: true,

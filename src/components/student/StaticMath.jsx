@@ -30,10 +30,13 @@ export function setCachedMathHtml(safeHtml, renderedHtml) {
   renderedMathCache.set(safeHtml, renderedHtml);
 }
 
-export function extractQuestionMathStrings(q) {
+export function extractQuestionMathStrings(q, includeExplanation = false) {
   if (!q) return [];
   const items = [];
   if (q.text) items.push(sanitizeExamHtml(q.text));
+  if (includeExplanation && q.explanation) {
+    items.push(sanitizeExamHtml(q.explanation));
+  }
   if (Array.isArray(q.options)) {
     for (let i = 0; i < q.options.length; i++) {
       const opt = q.options[i];

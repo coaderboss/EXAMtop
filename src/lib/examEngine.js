@@ -660,3 +660,295 @@ export function gradeTestSubmission({
     details,
   };
 }
+
+/**
+ * Builds pre-sorted descending score array + summary stats in O(N log N) once per cache window.
+ */
+export function buildSortedScoreStats(rawScores) {
+  const numericScores = [];
+  let sum = 0;
+  if (Array.isArray(rawScores)) {
+    for (let i = 0; i < rawScores.length; i++) {
+      const n = Number(rawScores[i]);
+      if (Number.isFinite(n)) {
+        numericScores.push(n);
+        sum += n;
+      }
+    }
+  }
+  numericScores.sort((a, b) => b - a);
+  const count = numericScores.length;
+  return {
+    sortedDesc: numericScores,
+    totalParticipants: count,
+    topScore: count > 0 ? numericScores[0] : 0,
+    avgScore: count > 0 ? Number((sum / count).toFixed(2)) : 0,
+  };
+}
+
+/**
+ * Computes exact competition rank & percentile on a descending sorted score list in O(log N).
+ */
+export function binarySearchDescRank(sortedDesc, targetScore) {
+  if (!Array.isArray(sortedDesc) || sortedDesc.length === 0) {
+    return { rank: 1, totalParticipants: 0, percentile: 100 };
+  }
+  const target = Number(targetScore);
+  let lo = 0;
+  let hi = sortedDesc.length;
+  while (lo < hi) {
+    const mid = (lo + hi) >>> 1;
+    if (sortedDesc[mid] > target) {
+      lo = mid + 1;
+    } else {
+      hi = mid;
+    }
+  }
+  const rank = lo + 1;
+  const totalParticipants = sortedDesc.length;
+  const percentile = Number(
+    (
+      (Math.max(0, totalParticipants - (rank - 1)) / totalParticipants) *
+      100
+    ).toFixed(1),
+  );
+  return { rank, totalParticipants, percentile };
+}
+
+/**
+ * Escapes HTML special characters for safe DOM/print-template interpolation (XSS guard).
+ */
+export function escapeHtmlText(value) {
+  return String(value ?? "")
+    .replace(/&/g, "&amp;")
+    .replace(/</g, "&lt;")
+    .replace(/>/g, "&gt;")
+    .replace(/"/g, "&quot;")
+    .replace(/'/g, "&#39;");
+}
+
+/**
+ * Determines whether a student result is unlocked for viewing.
+ */
+export function isExamResultVisible(testMeta, submission, nowMs = Date.now()) {
+  if (!testMeta) return false;
+  if (
+    testMeta.resultVis === "instant" ||
+    testMeta.released === true ||
+    submission?.isPublished === true
+  ) {
+    return true;
+  }
+  if (testMeta.resultVis === "scheduled" && testMeta.resultPublishTime) {
+    const pubTime = new Date(testMeta.resultPublishTime).getTime();
+    return Number.isFinite(pubTime) && nowMs >= pubTime;
+  }
+  return false;
+}
+
+/**
+ * Single-pass O(H) summary for Results Vault.
+ * Strictly excludes hidden-score (`scoreVis === "hide"`) tests from average score aggregation.
+ */
+export function computeVaultSummary(historyItems, nowMs = Date.now()) {
+  const items = Array.isArray(historyItems) ? historyItems : [];
+  let evaluatedCount = 0;
+  let pendingCount = 0;
+  let totalEarned = 0;
+  let totalPossible = 0;
+  let nextScheduledPublishMs = null;
+
+  for (let i = 0; i < items.length; i++) {
+    const h = items[i];
+    if (!h) continue;
+    if (isExamResultVisible(h.test, h.sub, nowMs)) {
+      evaluatedCount++;
+      if (h.test?.scoreVis !== "hide") {
+        totalEarned += Number(h.sub?.score || 0);
+        totalPossible += Number(h.test?.totalMarks || 100);
+      }
+    } else {
+      pendingCount++;
+      if (h.test?.resultVis === "scheduled" && h.test?.resultPublishTime) {
+        const pubMs = new Date(h.test.resultPublishTime).getTime();
+        if (
+          Number.isFinite(pubMs) &&
+          pubMs > nowMs &&
+          (nextScheduledPublishMs === null || pubMs < nextScheduledPublishMs)
+        ) {
+          nextScheduledPublishMs = pubMs;
+        }
+      }
+    }
+  }
+
+  return {
+    totalExams: items.length,
+    evaluatedCount,
+    pendingCount,
+    avgScorePct:
+      totalPossible > 0 ? Math.round((totalEarned / totalPossible) * 100) : 0,
+    nextScheduledPublishMs,
+  };
+}
+
+/**
+ * Single-pass O(Q) analytics & normalized detail index for Detailed Result View.
+ * Fixes negative-mark summation, Skipped vs Pending/Evaluated separation, and master section/time lookup.
+ */
+export function computeResultAnalytics(testMeta, sub) {
+  const safeDetails = Array.isArray(sub?.details) ? sub.details : [];
+  const masterQuestions = Array.isArray(testMeta?.questions)
+    ? testMeta.questions
+    : [];
+  const fallbackSection =
+    (Array.isArray(testMeta?.sections) && testMeta.sections[0]) || "General";
+  const timeMap =
+    sub?.timeSpentPerQuestion && typeof sub.timeSpentPerQuestion === "object"
+      ? sub.timeSpentPerQuestion
+      : {};
+
+  const sectionStats = {};
+  const counts = {
+    all: safeDetails.length,
+    correct: 0,
+    wrong: 0,
+    skipped: 0,
+    pending: 0,
+    evaluated: 0,
+    optionalIgnored: 0,
+  };
+
+  let positiveMarks = 0;
+  let negativePenalty = 0;
+  let totalTimeFromQs = 0;
+  let wastedTimeSecs = 0;
+  let fastestAttempt = null;
+  let slowestQ = null;
+
+  const enrichedDetails = new Array(safeDetails.length);
+
+  for (let idx = 0; idx < safeDetails.length; idx++) {
+    const d = safeDetails[idx] || {};
+    const masterQIdx = d.q?.index !== undefined ? d.q.index : idx;
+    const masterQ = masterQuestions[masterQIdx];
+    const q = masterQ || d.q || {};
+    const sec = masterQ?.section || d.q?.section || fallbackSection;
+    const rawTime = Number(timeMap[masterQIdx] ?? timeMap[idx] ?? 0);
+    const timeSecs = Number.isFinite(rawTime) && rawTime > 0 ? rawTime : 0;
+    const earnedNum = Number(d.earned || 0);
+    const status = d.status || "skipped";
+
+    totalTimeFromQs += timeSecs;
+
+    if (earnedNum > 0) positiveMarks += earnedNum;
+    else if (earnedNum < 0) negativePenalty += Math.abs(earnedNum);
+
+    if (status === "correct" || status === "partial") {
+      counts.correct++;
+      if (
+        timeSecs > 0 &&
+        (!fastestAttempt || timeSecs < fastestAttempt.timeSecs)
+      ) {
+        fastestAttempt = { qNum: idx + 1, timeSecs, status };
+      }
+    } else if (status === "wrong") {
+      counts.wrong++;
+      wastedTimeSecs += timeSecs;
+    } else if (status === "submitted") {
+      counts.pending++;
+    } else if (status === "evaluated") {
+      counts.evaluated++;
+    } else if (status === "extra_optional_ignored") {
+      counts.optionalIgnored++;
+    } else {
+      counts.skipped++;
+      wastedTimeSecs += timeSecs;
+    }
+
+    if (timeSecs > 0 && (!slowestQ || timeSecs > slowestQ.timeSecs)) {
+      slowestQ = { qNum: idx + 1, timeSecs, status };
+    }
+
+    if (!sectionStats[sec]) {
+      sectionStats[sec] = {
+        score: 0,
+        max: 0,
+        correct: 0,
+        wrong: 0,
+        skipped: 0,
+        pending: 0,
+        evaluated: 0,
+        total: 0,
+        time: 0,
+      };
+    }
+
+    const bucket = sectionStats[sec];
+    bucket.total += 1;
+    bucket.max += Number(q.marks || 0);
+    bucket.time += timeSecs;
+    if (status !== "extra_optional_ignored") {
+      bucket.score += earnedNum;
+    }
+    if (status === "correct" || status === "partial") {
+      if (status === "correct") bucket.correct += 1;
+    } else if (status === "wrong") {
+      bucket.wrong += 1;
+    } else if (status === "submitted") {
+      bucket.pending += 1;
+    } else if (status === "evaluated") {
+      bucket.evaluated += 1;
+    } else {
+      bucket.skipped += 1;
+    }
+
+    enrichedDetails[idx] = {
+      d,
+      originalQIdx: idx,
+      masterQIdx,
+      q,
+      section: sec,
+      timeSecs,
+      earnedNum,
+      status,
+    };
+  }
+
+  let strongestSec = { name: "-", pct: -1 };
+  let weakestSec = { name: "-", pct: 101 };
+  const secKeys = Object.keys(sectionStats);
+  if (secKeys.length > 1) {
+    for (let s = 0; s < secKeys.length; s++) {
+      const secName = secKeys[s];
+      const st = sectionStats[secName];
+      if (st.max > 0) {
+        const secPct = (st.score / st.max) * 100;
+        if (secPct > strongestSec.pct) strongestSec = { name: secName, pct: secPct };
+        if (secPct < weakestSec.pct) weakestSec = { name: secName, pct: secPct };
+      }
+    }
+  }
+
+  const totalQs =
+    safeDetails.length ||
+    Number(sub?.correct || 0) + Number(sub?.wrong || 0) + Number(sub?.skipped || 0);
+  const attemptedQs = Number(sub?.correct || 0) + Number(sub?.wrong || 0);
+
+  return {
+    enrichedDetails,
+    sectionStats,
+    counts,
+    positiveMarks: Number(positiveMarks.toFixed(2)),
+    negativePenalty: Number(negativePenalty.toFixed(2)),
+    totalTimeFromQs,
+    wastedTimeSecs,
+    avgTimePerQuestion: totalQs > 0 ? Math.round(totalTimeFromQs / totalQs) : 0,
+    fastestAttempt,
+    slowestQ,
+    strongestSec,
+    weakestSec,
+    totalQs,
+    attemptedQs,
+  };
+}

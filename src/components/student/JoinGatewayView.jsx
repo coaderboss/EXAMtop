@@ -9,11 +9,14 @@ const JoinGatewayView = memo(function JoinGatewayView({
   code,
   joinError,
   isFetchingTest,
+  pendingDraftPrompt,
   onChangeName,
   onChangeRoll,
   onChangeCode,
   onKeyDownJoin,
   onJoinTest,
+  onResumePendingDraft,
+  onDismissPendingDraft,
   onGoLogin,
 }) {
   return (
@@ -131,6 +134,38 @@ const JoinGatewayView = memo(function JoinGatewayView({
             </div>
           </div>
         </div>
+
+        {pendingDraftPrompt && (
+          <div className="mb-5 bg-amber-50 border border-amber-200 rounded-2xl p-3.5 flex items-center justify-between gap-3 animate-[fadeIn_0.2s_ease]">
+            <div className="min-w-0">
+              <div className="text-[11px] font-black text-amber-900 uppercase tracking-wider flex items-center gap-1.5">
+                <i className="ti ti-history text-amber-600 text-sm"></i>
+                Unfinished Draft Saved
+              </div>
+              <div className="text-xs font-bold text-amber-950 truncate mt-0.5">
+                Code: <span className="font-mono">{pendingDraftPrompt.code}</span>
+              </div>
+            </div>
+            <div className="flex items-center gap-1.5 shrink-0">
+              <button
+                type="button"
+                onClick={onResumePendingDraft}
+                disabled={isFetchingTest}
+                className="px-3 py-1.5 rounded-lg bg-amber-600 hover:bg-amber-700 text-white text-xs font-black transition-all cursor-pointer active:scale-95"
+              >
+                Resume
+              </button>
+              <button
+                type="button"
+                onClick={onDismissPendingDraft}
+                title="Dismiss saved draft"
+                className="p-1.5 rounded-lg text-amber-800 hover:bg-amber-100 cursor-pointer"
+              >
+                <i className="ti ti-x text-sm"></i>
+              </button>
+            </div>
+          </div>
+        )}
 
         {joinError && (
           <div className="bg-rose-50 text-rose-700 px-4 py-3 rounded-2xl text-[12.5px] font-bold mb-6 border border-rose-200 flex items-center gap-2.5 animate-[fadeIn_0.2s_ease]">

@@ -1,6 +1,7 @@
 import { NextResponse } from "next/server";
 import { adminDb } from "../../../../../lib/firebaseAdmin";
 import { verifyTestOwnerOrAdmin } from "../../../../../lib/authGuard";
+import { invalidateServerExamCache } from "../../../../../lib/serverExamCache";
 
 export const dynamic = "force-dynamic";
 
@@ -45,6 +46,10 @@ export async function POST(req) {
       await adminDb
         .ref(`test_submissions/${testId}/submissions/${targetSubKey}`)
         .remove();
+      await adminDb
+        .ref(`test_submissions/${testId}/score_index/${targetSubKey}`)
+        .remove()
+        .catch(() => {});
 
       if (deletedRollKey && deletedRollKey !== "noroll") {
         await adminDb
@@ -62,6 +67,7 @@ export async function POST(req) {
       // Submit count safely reduce karo
       const countRef = adminDb.ref(`tests_metadata/${testId}/submissionCount`);
       await countRef.transaction((count) => Math.max((count || 0) - 1, 0));
+      invalidateServerExamCache(`leaderboard_bundle:${testId}`);
     }
 
     // 2. GHOST BOUNCER CURE: Wipe the student's personal receipt!

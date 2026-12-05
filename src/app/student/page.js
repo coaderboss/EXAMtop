@@ -140,6 +140,7 @@ function StudentPortalContent() {
   const [step, setStep] = useState("join");
   const [isSubmitting, setIsSubmitting] = useState(false);
   const [draftToResume, setDraftToResume] = useState(null);
+  const [pendingDraftPrompt, setPendingDraftPrompt] = useState(null);
   const [paletteFilter, setPaletteFilter] = useState("all"); // "all" | "answered" | "marked" | "pending"
   const [visitedQs, setVisitedQs] = useState({ 0: true });
   const [lockedQs, setLockedQs] = useState({});
@@ -399,33 +400,41 @@ function StudentPortalContent() {
       return undefined;
     }
 
+    const isArenaLanding = searchParams?.get("arena") === "1";
     let cancelled = false;
     Promise.resolve().then(() => {
       if (cancelled || autoJoinTriggered.current) return;
 
-      const savedSession = sessionStorage.getItem("examitop_active_exam");
-      if (savedSession) {
-        try {
-          const parsed = JSON.parse(savedSession);
-          if (parsed.code) {
-            setCode(parsed.code);
-            setName(parsed.name || "");
-            setRoll(parsed.roll || "");
-            autoJoinTriggered.current = true;
-            handleJoinTestRef.current?.(
-              parsed.code,
-              parsed.name || "Student",
-              parsed.roll || "",
-              true,
-            );
-            return;
+      if (isArenaLanding) {
+        sessionStorage.removeItem("examitop_active_exam");
+        if (typeof window !== "undefined") {
+          window.history.replaceState({}, document.title, "/student");
+        }
+      } else {
+        const savedSession = sessionStorage.getItem("examitop_active_exam");
+        if (savedSession) {
+          try {
+            const parsed = JSON.parse(savedSession);
+            if (parsed.code) {
+              setCode(parsed.code);
+              setName(parsed.name || "");
+              setRoll(parsed.roll || "");
+              autoJoinTriggered.current = true;
+              handleJoinTestRef.current?.(
+                parsed.code,
+                parsed.name || "Student",
+                parsed.roll || "",
+                true,
+              );
+              return;
+            }
+          } catch {
+            // Ignore malformed session marker
           }
-        } catch {
-          // Ignore malformed session marker
         }
       }
 
-      // Fallback: O(1) indexed check for any pending unsubmitted draft
+      // Non-blocking draft detection: NEVER auto-hijack /student into an old exam!
       try {
         const hit = findPendingResumeDraft();
         if (hit?.draft) {
@@ -451,16 +460,13 @@ function StudentPortalContent() {
               (parsedRoll && parsedRoll !== "noroll" ? parsedRoll : "");
 
             if (targetCode) {
-              setCode(targetCode);
-              if (targetName) setName(targetName);
-              if (targetRoll) setRoll(targetRoll);
-              autoJoinTriggered.current = true;
-              handleJoinTestRef.current?.(
-                targetCode,
-                targetName || "Student",
-                targetRoll || "",
-                true,
-              );
+              setPendingDraftPrompt({
+                testId: draft.testId || parsedTestId,
+                storageKey,
+                code: targetCode,
+                name: targetName || "Student",
+                roll: targetRoll || "",
+              });
             }
           }
         }
@@ -472,7 +478,7 @@ function StudentPortalContent() {
     return () => {
       cancelled = true;
     };
-  }, [isMounted, authLoading, step]);
+  }, [isMounted, authLoading, step, searchParams]);
 
   // 1. Background MathJax Neighbor Pre-Warmer + Cross-Device Top Scroll Reset
   useIsomorphicLayoutEffect(() => {
@@ -2193,11 +2199,35 @@ function StudentPortalContent() {
           code={code}
           joinError={joinError}
           isFetchingTest={isFetchingTest}
+          pendingDraftPrompt={pendingDraftPrompt}
           onChangeName={setName}
           onChangeRoll={setRoll}
           onChangeCode={setCode}
           onKeyDownJoin={handleKeyDownJoin}
           onJoinTest={handleJoinTest}
+          onResumePendingDraft={() => {
+            if (!pendingDraftPrompt) return;
+            const { code: pCode, name: pName, roll: pRoll } = pendingDraftPrompt;
+            setCode(pCode);
+            if (pName && !currentUser) setName(pName);
+            if (pRoll) setRoll(pRoll);
+            setPendingDraftPrompt(null);
+            handleJoinTestRef.current?.(
+              pCode,
+              currentUser?.displayName || pName,
+              pRoll,
+              false,
+            );
+          }}
+          onDismissPendingDraft={() => {
+            if (pendingDraftPrompt?.testId) {
+              removeDraftsForTest(
+                pendingDraftPrompt.testId,
+                pendingDraftPrompt.storageKey,
+              );
+            }
+            setPendingDraftPrompt(null);
+          }}
           onGoLogin={() => router.push("/")}
         />
       )}

@@ -1,104 +1,226 @@
+// src/app/api/exam/leaderboard/route.js
 import { NextResponse } from "next/server";
-import { adminDb, adminAuth } from "../../../../lib/firebaseAdmin";
+import { adminDb } from "../../../../lib/firebaseAdmin";
+import { verifyCaller } from "../../../../lib/authGuard";
+import { coalesceCachedFetch } from "../../../../lib/serverExamCache";
+import {
+  buildSortedScoreStats,
+  binarySearchDescRank,
+} from "../../../../lib/examEngine";
 
 export const dynamic = "force-dynamic";
 
 export async function POST(req) {
   try {
-    // 🛡️ SCALE-02 & SEC FIX: Authenticate caller to prevent Leaderboard DDoS attacks
-    const authHeader = req.headers.get("authorization");
-    if (!authHeader || !authHeader.startsWith("Bearer ")) {
-      return NextResponse.json({ success: false, message: "Unauthorized: Missing Token" }, { status: 401 });
-    }
-    try {
-      const token = authHeader.split("Bearer ")[1].trim();
-      await adminAuth.verifyIdToken(token);
-    } catch (err) {
-      return NextResponse.json({ success: false, message: "Forbidden: Invalid Token" }, { status: 403 });
-    }
-
-    const body = await req.json();
-    const { testId, studentScore, score } = body;
-    const targetScore = Number(
-      studentScore !== undefined ? studentScore : score,
-    );
-
-    if (!testId || isNaN(targetScore)) {
+    const authResult = await verifyCaller(req);
+    if (!authResult.authorized) {
       return NextResponse.json(
-        { success: false, message: "Missing testId or valid score" },
+        { success: false, message: authResult.message || "Unauthorized" },
+        { status: authResult.status || 401 },
+      );
+    }
+    const callerUid = authResult.callerUid;
+
+    const body = await req.json().catch(() => null);
+    const rawTestId = body?.testId ? String(body.testId).trim() : "";
+    const clientScoreRaw =
+      body?.studentScore !== undefined ? body.studentScore : body?.score;
+    const clientScore =
+      clientScoreRaw !== undefined && clientScoreRaw !== null
+        ? Number(clientScoreRaw)
+        : NaN;
+
+    if (!rawTestId || /[.#$[\]/]/.test(rawTestId)) {
+      return NextResponse.json(
+        { success: false, message: "Valid testId is required." },
         { status: 400 },
       );
     }
 
-    let subsData = null;
-
-    // 1. Try Split Architecture: test_submissions/${testId}/submissions
-    const submissionsSnap = await adminDb
-      .ref(`test_submissions/${testId}/submissions`)
-      .once("value");
-    if (submissionsSnap.exists()) {
-      subsData = submissionsSnap.val();
-    } else {
-      // 2. Try root test_submissions/${testId}
-      const directSnap = await adminDb
-        .ref(`test_submissions/${testId}`)
-        .once("value");
-      if (directSnap.exists() && directSnap.val().submissions) {
-        subsData = directSnap.val().submissions;
-      }
-    }
-
-    // 3. Fallback to legacy tests/${testId}/submissions if new is missing
-    if (!subsData) {
-      const legacySnap = await adminDb
-        .ref(`tests/${testId}/submissions`)
-        .once("value");
-      if (legacySnap.exists()) {
-        subsData = legacySnap.val();
-      } else {
-        const oldSnapById = await adminDb
-          .ref("tests")
-          .orderByChild("id")
-          .equalTo(testId)
+    // 🚀 Coalesced 20s LRU Leaderboard Bundle (avoids downloading 10K full submission payloads per request)
+    const bundle = await coalesceCachedFetch(
+      `leaderboard_bundle:${rawTestId}`,
+      20_000,
+      async () => {
+        const metaSnap = await adminDb
+          .ref(`tests_metadata/${rawTestId}`)
           .once("value");
-        if (oldSnapById.exists()) {
-          const legacyKey = Object.keys(oldSnapById.val())[0];
-          subsData = oldSnapById.val()[legacyKey]?.submissions;
+        const metaVal = metaSnap.exists() ? metaSnap.val() : null;
+
+        let ownerUid = metaVal?.creatorUid || metaVal?.uid || null;
+        let ranksPublished = metaVal?.ranksPublished === true;
+        const expectedCount = Number(metaVal?.submissionCount || 0);
+
+        let scoreMap = null;
+        const idxSnap = await adminDb
+          .ref(`test_submissions/${rawTestId}/score_index`)
+          .once("value");
+
+        if (idxSnap.exists()) {
+          const idxVal = idxSnap.val() || {};
+          const idxKeysCount = Object.keys(idxVal).length;
+          // Use score_index directly unless pre-Phase-1 legacy submissions still need backfill
+          if (expectedCount === 0 || idxKeysCount >= expectedCount) {
+            scoreMap = idxVal;
+          }
         }
+
+        if (!scoreMap) {
+          let subsData = null;
+          const submissionsSnap = await adminDb
+            .ref(`test_submissions/${rawTestId}/submissions`)
+            .once("value");
+          if (submissionsSnap.exists()) {
+            subsData = submissionsSnap.val();
+          } else {
+            const directSnap = await adminDb
+              .ref(`test_submissions/${rawTestId}`)
+              .once("value");
+            if (directSnap.exists() && directSnap.val()?.submissions) {
+              subsData = directSnap.val().submissions;
+            }
+          }
+
+          if (subsData && typeof subsData === "object") {
+            const backfill = {};
+            const entries = Array.isArray(subsData)
+              ? subsData.map((s, idx) => [String(s?.uid || idx), s])
+              : Object.entries(subsData);
+
+            for (let i = 0; i < entries.length; i++) {
+              const [k, s] = entries[i];
+              if (s && s.score !== undefined && s.score !== null) {
+                const sc = Number(s.score);
+                if (Number.isFinite(sc)) backfill[k] = sc;
+              }
+            }
+            scoreMap = backfill;
+            if (Object.keys(backfill).length > 0 && metaVal) {
+              adminDb
+                .ref(`test_submissions/${rawTestId}/score_index`)
+                .update(backfill)
+                .catch(() => {});
+            }
+          } else {
+            // Legacy tests/${rawTestId}/submissions fallback
+            let legacySubs = null;
+            const legacySnap = await adminDb
+              .ref(`tests/${rawTestId}/submissions`)
+              .once("value");
+            if (legacySnap.exists()) {
+              legacySubs = legacySnap.val();
+            } else {
+              const oldSnapById = await adminDb
+                .ref("tests")
+                .orderByChild("id")
+                .equalTo(rawTestId)
+                .once("value");
+              if (oldSnapById.exists()) {
+                const legacyKey = Object.keys(oldSnapById.val())[0];
+                const legacyObj = oldSnapById.val()[legacyKey];
+                legacySubs = legacyObj?.submissions || null;
+                if (!ownerUid) {
+                  ownerUid = legacyObj?.creatorUid || legacyObj?.uid || null;
+                }
+                if (!metaVal) {
+                  ranksPublished = legacyObj?.ranksPublished === true;
+                }
+              }
+            }
+
+            scoreMap = {};
+            const list = Array.isArray(legacySubs)
+              ? legacySubs.filter(Boolean)
+              : Object.entries(legacySubs || {});
+            if (Array.isArray(legacySubs)) {
+              for (let i = 0; i < list.length; i++) {
+                const s = list[i];
+                const sc = Number(s?.score ?? 0);
+                if (Number.isFinite(sc)) {
+                  scoreMap[String(s?.uid || i)] = sc;
+                }
+              }
+            } else {
+              for (let i = 0; i < list.length; i++) {
+                const [k, s] = list[i];
+                if (s) {
+                  const sc = Number(s?.score ?? 0);
+                  if (Number.isFinite(sc)) scoreMap[k] = sc;
+                }
+              }
+            }
+          }
+        }
+
+        const stats = buildSortedScoreStats(Object.values(scoreMap || {}));
+        return {
+          ownerUid,
+          ranksPublished,
+          expectedCount,
+          scoreByUid: scoreMap || {},
+          ...stats,
+        };
+      },
+    );
+
+    const isOwner = Boolean(bundle?.ownerUid && bundle.ownerUid === callerUid);
+    if (!bundle?.ranksPublished && !isOwner) {
+      const userSnap = await adminDb
+        .ref(`users/${callerUid}/role`)
+        .once("value");
+      const isAdmin = userSnap.exists() && userSnap.val() === "admin";
+      if (!isAdmin) {
+        return NextResponse.json(
+          { success: false, message: "Leaderboard ranks are not published yet." },
+          { status: 403 },
+        );
       }
     }
 
-    const rawSubs = Array.isArray(subsData)
-      ? subsData.filter(Boolean)
-      : Object.values(subsData || {}).filter(Boolean);
-
-    if (rawSubs.length === 0) {
-      // Check metadata for participant count
-      const metaSnap = await adminDb
-        .ref(`tests_metadata/${testId}/submissionCount`)
-        .once("value");
-      const subCount = metaSnap.val() || 1;
-      return NextResponse.json({
-        success: true,
-        rank: 1,
-        totalParticipants: subCount,
-      });
+    if (!bundle || bundle.totalParticipants === 0) {
+      return NextResponse.json(
+        {
+          success: true,
+          rank: 1,
+          totalParticipants: Math.max(1, bundle?.expectedCount || 1),
+          percentile: 100,
+          topScore: Number.isFinite(clientScore) ? clientScore : 0,
+          avgScore: Number.isFinite(clientScore) ? clientScore : 0,
+        },
+        { headers: { "Cache-Control": "no-store" } },
+      );
     }
 
-    // Extract valid numeric scores only
-    const allScores = rawSubs
-      .map((s) => Number(s?.score ?? 0))
-      .filter((sc) => !isNaN(sc));
+    // Prefer authoritative server score for this caller UID when available
+    const serverCallerScore = bundle.scoreByUid?.[callerUid];
+    const effectiveScore = Number.isFinite(Number(serverCallerScore))
+      ? Number(serverCallerScore)
+      : clientScore;
 
-    // Rank is (number of students with higher score) + 1
-    const rank = allScores.filter((sc) => sc > targetScore).length + 1;
-    const totalParticipants = allScores.length;
+    if (!Number.isFinite(effectiveScore)) {
+      return NextResponse.json(
+        { success: false, message: "Valid submission score not found." },
+        { status: 400 },
+      );
+    }
 
-    return NextResponse.json({
-      success: true,
-      rank,
-      totalParticipants,
-    });
+    // ⚡ O(log N) binary search rank calculation
+    const { rank, totalParticipants, percentile } = binarySearchDescRank(
+      bundle.sortedDesc,
+      effectiveScore,
+    );
+
+    return NextResponse.json(
+      {
+        success: true,
+        rank,
+        totalParticipants,
+        percentile,
+        topScore: bundle.topScore,
+        avgScore: bundle.avgScore,
+      },
+      { headers: { "Cache-Control": "no-store" } },
+    );
   } catch (error) {
     console.error("Leaderboard API Error:", error);
     return NextResponse.json(

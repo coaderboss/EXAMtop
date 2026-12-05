@@ -4,7 +4,10 @@ import { ServerValue } from "firebase-admin/database";
 import { adminDb } from "../../../lib/firebaseAdmin";
 import { verifyCaller } from "../../../lib/authGuard";
 import { gradeTestSubmission } from "../../../lib/examEngine";
-import { coalesceCachedFetch } from "../../../lib/serverExamCache";
+import {
+  coalesceCachedFetch,
+  invalidateServerExamCache,
+} from "../../../lib/serverExamCache";
 export const dynamic = "force-dynamic";
 
 export async function POST(req) {
@@ -419,6 +422,9 @@ export async function POST(req) {
               : null,
           details: cleanFinalSub.details || [],
         }),
+        [`test_submissions/${testId}/score_index/${safeUserKey}`]: Number(
+          score.toFixed(2),
+        ),
         [`tests_metadata/${testId}/submissionCount`]: ServerValue.increment(1),
         [`exam_sessions/${testId}/${callerUid}`]: null,
       };
@@ -429,6 +435,7 @@ export async function POST(req) {
       }
 
       await adminDb.ref().update(atomicUpdates);
+      invalidateServerExamCache(`leaderboard_bundle:${testId}`);
     }
 
     return NextResponse.json({
