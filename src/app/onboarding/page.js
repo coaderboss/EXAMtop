@@ -20,7 +20,7 @@ export default function Onboarding() {
       if (currentUser.profileLocked || userRole === "admin") {
         router.replace(
           userRole === "examiner"
-            ? "/tests"
+            ? "/dashboard"
             : userRole === "admin"
               ? "/admin"
               : "/student-dashboard",
@@ -62,7 +62,7 @@ export default function Onboarding() {
 
       await update(ref(database, `users/${currentUser.uid}`), updateData);
       window.location.href =
-        userRole === "student" ? "/student-dashboard" : "/tests";
+        userRole === "student" ? "/student-dashboard" : "/dashboard";
     } catch (err) {
       setError("Failed to secure profile. Please try again.");
       setIsSaving(false);

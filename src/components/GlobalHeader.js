@@ -197,9 +197,10 @@ export default function GlobalHeader() {
     } else if (userRole === 'examiner') {
         return (
             <>
+                <Link href="/dashboard" className={`nav-tab ${pathname === '/dashboard' ? 'active' : ''}`}><i className="ti ti-layout-dashboard"></i> Dashboard</Link>
                 <Link href="/tests" className={`nav-tab ${pathname === '/tests' ? 'active' : ''}`}><i className="ti ti-list-check"></i> My Vault</Link>
                 <Link href="/create" className={`nav-tab ${pathname === '/create' ? 'active' : ''}`}><i className="ti ti-pencil"></i> Create Test</Link>
-                <Link href="/results" className={`nav-tab ${pathname === '/results' ? 'active' : ''}`}><i className="ti ti-world"></i> Global Results</Link>
+                <Link href="/results" className={`nav-tab ${pathname === '/results' ? 'active' : ''}`}><i className="ti ti-trophy"></i> Ranks</Link>
             </>
         );
     } else if (userRole === 'admin') {

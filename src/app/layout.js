@@ -336,6 +336,12 @@ function Header() {
           >
             <i className="ti ti-pencil"></i> Create Test
           </Link>
+          <Link
+            href="/results"
+            className={`nav-tab ${pathname === "/results" ? "active" : ""}`}
+          >
+            <i className="ti ti-trophy"></i> Ranks
+          </Link>
         </>
       );
     } else if (userRole === "admin") {
