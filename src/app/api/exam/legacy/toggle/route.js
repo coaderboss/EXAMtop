@@ -1,6 +1,10 @@
 import { NextResponse } from "next/server";
 import { adminDb } from "../../../../../lib/firebaseAdmin";
-import { verifyTestOwnerOrAdmin } from "../../../../../lib/authGuard";
+import {
+  verifyTestOwnerOrAdmin,
+  isValidFirebaseKey,
+} from "../../../../../lib/authGuard";
+import { invalidateServerExamCache } from "../../../../../lib/serverExamCache";
 
 export const dynamic = "force-dynamic";
 
@@ -9,15 +13,32 @@ export async function POST(req) {
     const { testId, legacyKey, isActive, closeDate, openDate } =
       await req.json();
 
-    if (!testId && !legacyKey) {
+    const cleanTestId = testId ? String(testId).trim() : "";
+    const cleanLegacyKey = legacyKey ? String(legacyKey).trim() : "";
+
+    if (!cleanTestId && !cleanLegacyKey) {
       return NextResponse.json(
         { success: false, message: "Missing testId or legacyKey." },
         { status: 400 },
       );
     }
 
+    if (
+      (cleanTestId && !isValidFirebaseKey(cleanTestId)) ||
+      (cleanLegacyKey && !isValidFirebaseKey(cleanLegacyKey))
+    ) {
+      return NextResponse.json(
+        { success: false, message: "Invalid identifier format." },
+        { status: 400 },
+      );
+    }
+
     // 🛡️ AUTH & AUTHORIZATION CHECK (P0.1 Lockdown)
-    const authResult = await verifyTestOwnerOrAdmin(req, testId, legacyKey);
+    const authResult = await verifyTestOwnerOrAdmin(
+      req,
+      cleanTestId || cleanLegacyKey,
+      cleanLegacyKey || cleanTestId,
+    );
     if (!authResult.authorized) {
       return NextResponse.json(
         { success: false, message: authResult.message },
@@ -33,23 +54,34 @@ export async function POST(req) {
     if (closeDate !== undefined) payload.closeDate = closeDate;
     if (openDate !== undefined) payload.openDate = openDate;
 
-    // 1. Update Legacy Node
-    const targetLegacyKey = legacyKey || testId;
+    let resolvedCode = "";
+
+    // 1. Update Legacy Node if present
+    const targetLegacyKey = cleanLegacyKey || cleanTestId;
     if (targetLegacyKey) {
-      updates[`tests/${targetLegacyKey}/isActive`] = payload.isActive;
-      if (closeDate !== undefined)
-        updates[`tests/${targetLegacyKey}/closeDate`] = payload.closeDate;
-      if (openDate !== undefined)
-        updates[`tests/${targetLegacyKey}/openDate`] = payload.openDate;
+      const legacySnap = await adminDb.ref(`tests/${targetLegacyKey}`).once("value");
+      if (legacySnap.exists()) {
+        const legacyVal = legacySnap.val() || {};
+        if (legacyVal.code) resolvedCode = String(legacyVal.code).trim().toUpperCase();
+        updates[`tests/${targetLegacyKey}/isActive`] = payload.isActive;
+        if (closeDate !== undefined)
+          updates[`tests/${targetLegacyKey}/closeDate`] = payload.closeDate;
+        if (openDate !== undefined)
+          updates[`tests/${targetLegacyKey}/openDate`] = payload.openDate;
+      }
     }
 
     // 2. Update Split Metadata Node if it exists
-    const targetTestId = testId || legacyKey;
+    const targetTestId = cleanTestId || cleanLegacyKey;
     if (targetTestId) {
       const metaSnap = await adminDb
         .ref(`tests_metadata/${targetTestId}`)
         .once("value");
       if (metaSnap.exists()) {
+        const metaVal = metaSnap.val() || {};
+        if (!resolvedCode && metaVal.code) {
+          resolvedCode = String(metaVal.code).trim().toUpperCase();
+        }
         updates[`tests_metadata/${targetTestId}/isActive`] = payload.isActive;
         if (closeDate !== undefined)
           updates[`tests_metadata/${targetTestId}/closeDate`] =
@@ -59,7 +91,14 @@ export async function POST(req) {
       }
     }
 
-    await adminDb.ref().update(updates);
+    if (Object.keys(updates).length > 0) {
+      await adminDb.ref().update(updates);
+    }
+
+    invalidateServerExamCache(`eval_paper:${targetTestId}`);
+    if (resolvedCode) {
+      invalidateServerExamCache(`fetch_code:${resolvedCode}`);
+    }
 
     return NextResponse.json({
       success: true,

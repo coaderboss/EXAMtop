@@ -952,3 +952,523 @@ export function computeResultAnalytics(testMeta, sub) {
     attemptedQs,
   };
 }
+
+/**
+ * Normalizes proctoring strike logs from submission payloads in O(L).
+ * Handles both modern (`cheatLogs`) and legacy arrays (`antiCheatLogs`, `logs`, `events`, `warnings`).
+ */
+export function extractProctorStats(sub) {
+  const logs =
+    (Array.isArray(sub?.cheatLogs) && sub.cheatLogs) ||
+    (Array.isArray(sub?.antiCheatLogs) && sub.antiCheatLogs) ||
+    (Array.isArray(sub?.logs) && sub.logs) ||
+    (Array.isArray(sub?.events) && sub.events) ||
+    (Array.isArray(sub?.warnings) && sub.warnings) ||
+    [];
+
+  let isKicked = logs.length >= 3;
+  if (!isKicked && logs.length > 0) {
+    for (let i = 0; i < logs.length; i++) {
+      const l = logs[i];
+      const msg =
+        typeof l === "string"
+          ? l
+          : String(l?.reason || l?.msg || l?.event || "");
+      const lower = msg.toLowerCase();
+      if (lower.includes("auto-submit") || lower.includes("violat")) {
+        isKicked = true;
+        break;
+      }
+    }
+  }
+
+  return {
+    logs,
+    strikeCount: logs.length,
+    isClean: logs.length === 0,
+    isKicked,
+  };
+}
+
+/**
+ * Evaluates optional Qualification / Pass-Fail cutoff configured by Examiner.
+ * Returns `null` when cutoff is disabled/unset ("na dale to koi nhi"), or
+ * `{ hasCutoff, passed, label, shortLabel, cutoffMarks, cutoffPct, mode, value, scoreNum, pct }`.
+ */
+export function evaluateCutoffStatus(score, totalMarks, testMeta) {
+  const rawMode = testMeta?.passingMode;
+  const rawVal = testMeta?.passingValue;
+
+  let mode = rawMode || "none";
+  let value =
+    rawVal !== undefined && rawVal !== null && rawVal !== ""
+      ? Number(rawVal)
+      : NaN;
+
+  // Backward-compatible explicit cutoff fields if ever provided
+  if (mode === "none" && Number.isFinite(Number(testMeta?.passingMarks))) {
+    mode = "marks";
+    value = Number(testMeta.passingMarks);
+  } else if (mode === "none" && Number.isFinite(Number(testMeta?.passingPct))) {
+    mode = "percent";
+    value = Number(testMeta.passingPct);
+  }
+
+  if (mode !== "marks" && mode !== "percent") return null;
+  if (!Number.isFinite(value)) return null;
+
+  const total = Number(totalMarks ?? testMeta?.totalMarks ?? 100);
+  const safeTotal = Number.isFinite(total) && total > 0 ? total : 100;
+  const scoreNum = Number(score ?? 0);
+  const safeScore = Number.isFinite(scoreNum) ? scoreNum : 0;
+
+  let cutoffMarks;
+  let cutoffPct;
+  if (mode === "percent") {
+    const clampedPct = Math.max(0, Math.min(100, value));
+    cutoffPct = Number(clampedPct.toFixed(2));
+    cutoffMarks = Number(((safeTotal * clampedPct) / 100).toFixed(2));
+  } else {
+    cutoffMarks = Number(value.toFixed(2));
+    cutoffPct = Number(((cutoffMarks / safeTotal) * 100).toFixed(1));
+  }
+
+  const passed = safeScore >= cutoffMarks;
+  const pct = Math.round((safeScore / safeTotal) * 100);
+
+  return {
+    hasCutoff: true,
+    passed,
+    label: passed ? "Qualified" : "Disqualified",
+    shortLabel: passed ? "PASS" : "FAIL",
+    cutoffMarks,
+    cutoffPct,
+    mode,
+    value: mode === "percent" ? cutoffPct : cutoffMarks,
+    scoreNum: safeScore,
+    pct,
+  };
+}
+
+/**
+ * Single-pass O(S * Q) Examiner Class Analytics engine.
+ * Eliminates nested `.find()` scans (1M ops on 10K x 100Q) and `Math.max(...scores)` call-stack overflow.
+ */
+export function computeExaminerClassAnalytics(testMeta, submissions) {
+  const safeSubs = Array.isArray(submissions)
+    ? submissions.filter(Boolean)
+    : Object.values(submissions || {}).filter(Boolean);
+  const safeQuestions = Array.isArray(testMeta?.questions)
+    ? testMeta.questions
+    : [];
+
+  const totalSubs = safeSubs.length;
+  const totalMarks = Number(testMeta?.totalMarks) || 100;
+  const cutoffPreview = evaluateCutoffStatus(0, totalMarks, testMeta);
+  const cutoffEnabled = Boolean(cutoffPreview);
+
+  const brackets = [0, 0, 0, 0];
+  const qStats = safeQuestions.map((q, idx) => ({
+    idx,
+    text: q?.text || `Question ${idx + 1}`,
+    type: q?.type || "mcq",
+    marks: Number(q?.marks || 1),
+    wrongCount: 0,
+    correctCount: 0,
+    skippedCount: 0,
+    accuracy: 0,
+  }));
+
+  let highestScore = totalSubs > 0 ? -Infinity : 0;
+  let lowestScore = totalSubs > 0 ? Infinity : 0;
+  let scoreSum = 0;
+  let qualifiedCount = 0;
+  let disqualifiedCount = 0;
+  let flaggedCount = 0;
+  let kickedCount = 0;
+
+  // Bounded top-5 insertion avoids O(S log S) sort if we only need top 5, keeping full numeric stability
+  const top5Leaderboard = [];
+
+  for (let sIdx = 0; sIdx < totalSubs; sIdx++) {
+    const sub = safeSubs[sIdx];
+    const sc = Number(sub.score) || 0;
+    scoreSum += sc;
+    if (sc > highestScore) highestScore = sc;
+    if (sc < lowestScore) lowestScore = sc;
+
+    const pct = totalMarks > 0 ? (sc / totalMarks) * 100 : 0;
+    if (pct <= 25) brackets[0]++;
+    else if (pct <= 50) brackets[1]++;
+    else if (pct <= 75) brackets[2]++;
+    else brackets[3]++;
+
+    if (cutoffEnabled) {
+      if (sc >= cutoffPreview.cutoffMarks) qualifiedCount++;
+      else disqualifiedCount++;
+    } else if (pct >= 40) {
+      qualifiedCount++;
+    }
+
+    const proctor = extractProctorStats(sub);
+    if (proctor.strikeCount > 0) flaggedCount++;
+    if (proctor.isKicked) kickedCount++;
+
+    // Maintain Top-5 sorted slice in O(1)
+    if (
+      top5Leaderboard.length < 5 ||
+      sc > Number(top5Leaderboard[top5Leaderboard.length - 1].score || 0)
+    ) {
+      top5Leaderboard.push(sub);
+      top5Leaderboard.sort((a, b) => (Number(b.score) || 0) - (Number(a.score) || 0));
+      if (top5Leaderboard.length > 5) top5Leaderboard.pop();
+    }
+
+    // O(Q) per-question counters via direct index lookup (no `.find()`)
+    const details = Array.isArray(sub.details) ? sub.details : [];
+    const seenForSub = qStats.length > 0 ? new Uint8Array(qStats.length) : null;
+    for (let dIdx = 0; dIdx < details.length; dIdx++) {
+      const detail = details[dIdx];
+      if (!detail) continue;
+      const targetQIdx =
+        detail.q?.index !== undefined ? Number(detail.q.index) : dIdx;
+      const bucket = qStats[targetQIdx];
+      if (!bucket) continue;
+      if (seenForSub) seenForSub[targetQIdx] = 1;
+
+      if (Number(detail.earned || 0) > 0) bucket.correctCount++;
+      else if (detail.status === "skipped" || detail.status === "extra_optional_ignored") {
+        bucket.skippedCount++;
+      } else {
+        bucket.wrongCount++;
+      }
+    }
+    if (seenForSub) {
+      for (let q = 0; q < qStats.length; q++) {
+        if (!seenForSub[q]) qStats[q].skippedCount++;
+      }
+    }
+  }
+
+  for (let q = 0; q < qStats.length; q++) {
+    qStats[q].accuracy =
+      totalSubs > 0 ? Math.round((qStats[q].correctCount / totalSubs) * 100) : 0;
+  }
+
+  const avgScore = totalSubs > 0 ? Number((scoreSum / totalSubs).toFixed(1)) : 0;
+  const avgPct =
+    totalMarks > 0 ? Math.min(100, Math.round((avgScore / totalMarks) * 100)) : 0;
+  const passRate =
+    totalSubs > 0 ? Math.round((qualifiedCount / totalSubs) * 100) : 0;
+
+  const toughestQs = [...qStats]
+    .sort((a, b) => b.wrongCount - a.wrongCount)
+    .slice(0, 3);
+  const easiestQs = [...qStats]
+    .sort((a, b) => b.correctCount - a.correctCount)
+    .slice(0, 3);
+
+  return {
+    totalSubs,
+    totalMarks,
+    highestScore,
+    lowestScore,
+    avgScore,
+    avgPct,
+    cutoffEnabled,
+    cutoffMarks: cutoffPreview ? cutoffPreview.cutoffMarks : null,
+    qualifiedCount,
+    disqualifiedCount,
+    passRate,
+    flaggedCount,
+    kickedCount,
+    brackets,
+    maxBracketCount: Math.max(...brackets, 1),
+    toughestQs,
+    easiestQs,
+    top5Leaderboard,
+  };
+}
+
+/**
+ * Pure O(S * Q) Submission Re-grader (replaces duplicated Answer-Key & Magic-Recalculate grading code).
+ * Enforces Set-deduplicated MSQ, trimmed Integer comparison, normalized section caps, and manual subjective preservation.
+ */
+export function regradeSubmissionsBatch({
+  testMeta,
+  questions = [],
+  submissions = [],
+}) {
+  const safeQuestions = Array.isArray(questions) ? questions : [];
+  const safeSubmissions = Array.isArray(submissions)
+    ? submissions.filter(Boolean)
+    : Object.values(submissions || {}).filter(Boolean);
+
+  const neg = Math.abs(Number(testMeta?.negMarking || 0)) || 0;
+  const normalizedSecRules = normalizeSectionRulesMap(testMeta?.sectionRules || {});
+  const defaultSec =
+    (Array.isArray(testMeta?.sections) && testMeta.sections[0]) || "General";
+
+  return safeSubmissions.map((originalSub) => {
+    const secAttemptCounts = Object.create(null);
+    let newScore = 0;
+    let newCorrect = 0;
+    let newWrong = 0;
+    let newSkipped = 0;
+
+    const origDetails = Array.isArray(originalSub.details)
+      ? originalSub.details
+      : [];
+
+    const updatedDetails = origDetails.map((d, i) => {
+      const safeD = d || {};
+      const qIdx = safeD.q?.index !== undefined ? safeD.q.index : i;
+      const q = safeQuestions[qIdx] || safeQuestions[i] || safeD.q || {};
+      const qMarks = Number.isFinite(Number(q.marks)) ? Number(q.marks) : 4;
+      const ans = safeD.ans || {};
+      let rawVal = ans.val;
+      if (typeof rawVal === "string") rawVal = rawVal.trim();
+
+      const hasVal =
+        rawVal !== null &&
+        rawVal !== undefined &&
+        rawVal !== "" &&
+        rawVal !== -1 &&
+        (!Array.isArray(rawVal) || rawVal.length > 0);
+
+      const qSecRaw = q.section || defaultSec || "General";
+      const qSecKey = String(qSecRaw).trim().toLowerCase();
+      const secLimit = normalizedSecRules.get(qSecKey) || 0;
+
+      // Preserve existing manual subjective evaluation even if val was empty or modified
+      if (
+        (q.type === "subjective" &&
+          (safeD.isManual || safeD.status === "evaluated")) ||
+        (!hasVal && (safeD.status === "evaluated" || safeD.isManual))
+      ) {
+        const keptEarned = Number(safeD.earned || 0);
+        newScore += keptEarned;
+        if (keptEarned > 0) newCorrect++;
+        else if (keptEarned < 0) newWrong++;
+        else newSkipped++;
+        return { ...safeD, q };
+      }
+
+      if (!hasVal) {
+        newSkipped++;
+        return { ...safeD, q, status: "skipped", earned: 0 };
+      }
+
+      if (secLimit > 0) {
+        secAttemptCounts[qSecKey] = (secAttemptCounts[qSecKey] || 0) + 1;
+        if (secAttemptCounts[qSecKey] > secLimit) {
+          newSkipped++;
+          return { ...safeD, q, status: "extra_optional_ignored", earned: 0 };
+        }
+      }
+
+      let status = "wrong";
+      let earned = -neg;
+
+      if (q.type === "mcq") {
+        const correctChoice = Array.isArray(q.correct)
+          ? q.correct[0]
+          : q.correct;
+        if (
+          correctChoice !== undefined &&
+          correctChoice !== null &&
+          String(rawVal) === String(correctChoice).trim()
+        ) {
+          status = "correct";
+          earned = qMarks;
+          newCorrect++;
+        } else {
+          status = "wrong";
+          earned = -neg;
+          newWrong++;
+        }
+      } else if (q.type === "msq") {
+        const userSel = Array.isArray(rawVal)
+          ? Array.from(new Set(rawVal.map(String)))
+          : [String(rawVal)];
+        const corrSel = Array.isArray(q.correct)
+          ? Array.from(new Set(q.correct.map(String)))
+          : [];
+        const corrSet = new Set(corrSel);
+        const hasWrong = userSel.some((x) => !corrSet.has(x));
+        const correctlySelected = userSel.filter((x) => corrSet.has(x)).length;
+
+        if (hasWrong || corrSel.length === 0) {
+          status = "wrong";
+          earned = -neg;
+          newWrong++;
+        } else if (correctlySelected === corrSel.length) {
+          status = "correct";
+          earned = qMarks;
+          newCorrect++;
+        } else if (correctlySelected > 0) {
+          const partial = (qMarks / corrSel.length) * correctlySelected;
+          earned = Math.round(partial * 100) / 100;
+          status = "partial";
+          newCorrect++;
+        } else {
+          status = "wrong";
+          earned = -neg;
+          newWrong++;
+        }
+      } else if (q.type === "integer") {
+        const correctRaw = q.correctInt ?? q.correct ?? "";
+        const studentNum = Number(rawVal);
+        const masterNum = Number(correctRaw);
+        const isNumeric =
+          !isNaN(studentNum) &&
+          !isNaN(masterNum) &&
+          String(correctRaw).trim() !== "";
+        const isMatch = isNumeric
+          ? Math.abs(studentNum - masterNum) < 0.0001
+          : String(rawVal).toLowerCase() ===
+            String(correctRaw).trim().toLowerCase();
+
+        if (isMatch) {
+          status = "correct";
+          earned = qMarks;
+          newCorrect++;
+        } else {
+          status = "wrong";
+          earned = -neg;
+          newWrong++;
+        }
+      } else {
+        status = "submitted";
+        earned = 0;
+        newSkipped++;
+      }
+
+      newScore += earned;
+      return { ...safeD, q, status, earned };
+    });
+
+    return {
+      ...originalSub,
+      details: updatedDetails,
+      score: Number(newScore.toFixed(2)),
+      correct: newCorrect,
+      wrong: newWrong,
+      skipped: newSkipped,
+      evaluated: true,
+    };
+  });
+}
+
+/**
+ * Pure O(Q) Examiner Grade Override applicator.
+ * Maps overrides safely by question index (never raw array position assumption) and validates bounds.
+ */
+export function applyManualOverrideToSubmission({
+  sub,
+  questions = [],
+  evalOverrides = {},
+  auditReason = "",
+  examinerLabel = "Examiner",
+}) {
+  if (!sub || !Array.isArray(sub.details)) {
+    return { error: "Invalid submission payload." };
+  }
+
+  const cleanReason = String(auditReason || "").trim();
+  if (!cleanReason) {
+    return { error: "Audit reason is mandatory for manual grading." };
+  }
+
+  const nextDetails = sub.details.map((d) => ({ ...d }));
+  const detailByOrigIdx = new Map();
+  for (let i = 0; i < nextDetails.length; i++) {
+    const qIdx =
+      nextDetails[i]?.q?.index !== undefined ? nextDetails[i].q.index : i;
+    detailByOrigIdx.set(Number(qIdx), i);
+  }
+
+  const overrideKeys = Object.keys(evalOverrides || {});
+  const nowStr = new Date().toLocaleString("en-IN");
+
+  for (let k = 0; k < overrideKeys.length; k++) {
+    const rawOverride = evalOverrides[overrideKeys[k]];
+    if (rawOverride === "" || rawOverride === null || rawOverride === undefined) {
+      continue;
+    }
+
+    const qIdx = Number(overrideKeys[k]);
+    const detailPos = detailByOrigIdx.has(qIdx) ? detailByOrigIdx.get(qIdx) : qIdx;
+    const targetDetail = nextDetails[detailPos];
+    if (!targetDetail) continue;
+
+    const masterQ = questions[qIdx] || targetDetail.q || {};
+    const maxMarks = Number(masterQ.marks ?? 4);
+    const minMarks = -Math.max(100, Math.abs(maxMarks) * 2);
+    const awarded = Number(rawOverride);
+
+    if (!Number.isFinite(awarded)) {
+      return { error: `Invalid numeric marks entered for Q.${qIdx + 1}.` };
+    }
+    if (awarded > maxMarks) {
+      return {
+        error: `Marks for Q.${qIdx + 1} cannot exceed ${maxMarks}!`,
+      };
+    }
+    if (awarded < minMarks) {
+      return {
+        error: `Marks for Q.${qIdx + 1} cannot be lower than ${minMarks}!`,
+      };
+    }
+
+    targetDetail.earned = awarded;
+    targetDetail.status = "evaluated";
+    targetDetail.isManual = true;
+    const existingLogs = Array.isArray(targetDetail.auditLogs)
+      ? [...targetDetail.auditLogs]
+      : [];
+    existingLogs.push({
+      date: nowStr,
+      examiner: examinerLabel || "Examiner",
+      reason: cleanReason,
+      awarded,
+    });
+    targetDetail.auditLogs = existingLogs;
+  }
+
+  let newTotal = 0;
+  let newCorrect = 0;
+  let newWrong = 0;
+  let newSkipped = 0;
+
+  for (let i = 0; i < nextDetails.length; i++) {
+    const d = nextDetails[i];
+    const earnedNum = Number(d?.earned) || 0;
+    newTotal += earnedNum;
+    if (d?.status === "skipped" || d?.status === "extra_optional_ignored") {
+      newSkipped++;
+    } else if (earnedNum > 0) {
+      newCorrect++;
+    } else if (earnedNum < 0) {
+      newWrong++;
+    } else if (d?.q?.type === "subjective") {
+      newSkipped++;
+    } else {
+      newWrong++;
+    }
+  }
+
+  return {
+    error: null,
+    submission: {
+      ...sub,
+      details: nextDetails,
+      score: Number(newTotal.toFixed(2)),
+      correct: newCorrect,
+      wrong: newWrong,
+      skipped: newSkipped,
+      evaluated: true,
+      evaluatedBy: examinerLabel || "Examiner",
+    },
+  };
+}

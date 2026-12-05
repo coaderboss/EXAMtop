@@ -34,7 +34,7 @@ const DataContext = createContext();
 const examinerInflightFetches = new Map();
 
 const testFingerprint = (t) =>
-  `${t?.id ?? ""}|${t?.title ?? ""}|${t?.submissionCount ?? 0}|${Boolean(t?.released)}|${t?.isActive !== false}|${t?.totalMarks ?? ""}|${t?.questionCount ?? 0}|${t?.resultVis ?? ""}|${t?.radarVisible ? 1 : 0}|${t?.expiryDate ?? ""}`;
+  `${t?.id ?? ""}|${t?.title ?? ""}|${t?.submissionCount ?? 0}|${Boolean(t?.released)}|${t?.isActive !== false}|${t?.totalMarks ?? ""}|${t?.questionCount ?? 0}|${t?.resultVis ?? ""}|${t?.radarVisible ? 1 : 0}|${t?.expiryDate ?? ""}|${t?.passingMode ?? ""}|${t?.passingValue ?? ""}|${t?.ranksPublished ? 1 : 0}|${t?.scoreVis ?? ""}|${t?.negMarking ?? 0}|${t?.openDate ?? ""}|${t?.closeDate ?? ""}`;
 
 function normalizeLegacyTests(list) {
   return list.map((t) => {

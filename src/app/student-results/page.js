@@ -15,6 +15,7 @@ import {
 import ResultsVaultView from "../../components/student/ResultsVaultView";
 import {
   escapeHtmlText,
+  evaluateCutoffStatus,
   isExamResultVisible,
   computeVaultSummary,
   computeResultAnalytics,
@@ -87,7 +88,7 @@ export default function StudentResults() {
   }, [myHistory]);
 
   const resultListFingerprint = (item) =>
-    `${item?.test?.id ?? ""}|${item?.sub?.score ?? 0}|${Boolean(item?.test?.released)}|${Boolean(item?.sub?.isPublished)}|${item?.test?.resultVis ?? ""}|${item?.test?.scoreVis ?? ""}`;
+    `${item?.test?.id ?? ""}|${item?.sub?.score ?? 0}|${Boolean(item?.test?.released)}|${Boolean(item?.sub?.isPublished)}|${item?.test?.resultVis ?? ""}|${item?.test?.scoreVis ?? ""}|${item?.test?.passingMode ?? "none"}|${item?.test?.passingValue ?? ""}`;
 
   const vaultSummary = useMemo(
     () => computeVaultSummary(myHistory, nowTick),
@@ -215,6 +216,8 @@ export default function StudentResults() {
             let tScoreVis = sub.scoreVis || "show";
             let tReleased = false;
             let tPubTime = sub.resultPublishTime || null;
+            let tPassingMode = sub.passingMode || "none";
+            let tPassingValue = sub.passingValue ?? null;
 
             try {
               const cachedMeta = sessionMetaCache.get(testId);
@@ -242,6 +245,11 @@ export default function StudentResults() {
                 tScoreVis = m.scoreVis || sub.scoreVis || "show";
                 tReleased = m.released === true;
                 tPubTime = m.resultPublishTime || sub.resultPublishTime || null;
+                tPassingMode = m.passingMode || sub.passingMode || "none";
+                tPassingValue =
+                  m.passingValue !== undefined
+                    ? m.passingValue
+                    : (sub.passingValue ?? null);
               } else {
                 title = title || `Assessment (${code})`;
                 totalMarks = totalMarks || 100;
@@ -265,6 +273,8 @@ export default function StudentResults() {
                 scoreVis: tScoreVis,
                 released: tReleased,
                 resultPublishTime: tPubTime,
+                passingMode: tPassingMode,
+                passingValue: tPassingValue,
               },
               sub: {
                 score: Number(sub.score || 0),
@@ -553,6 +563,9 @@ export default function StudentResults() {
 
             if (recRes.ok) {
               const recData = await recRes.json();
+              if (recData?.testMetaPatch && typeof recData.testMetaPatch === "object") {
+                fullTest = { ...fullTest, ...recData.testMetaPatch };
+              }
               if (recData?.questions && Array.isArray(recData.questions)) {
                 fullTest.questions = recData.questions;
               }
@@ -644,12 +657,14 @@ export default function StudentResults() {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [myHistory, selectedResult]);
 
-  //  PREMIUM EXAMITOP CERTIFICATE GENERATOR (XSS-Escaped & Offline-Safe)
+  //  PREMIUM EXAMITOP CERTIFICATE GENERATOR (XSS-Escaped, Cutoff & scoreVis Aware)
   const generateCertificate = () => {
     const { test, sub } = selectedResult;
     const pct =
       test.totalMarks > 0 ? Math.round((sub.score / test.totalMarks) * 100) : 0;
     const dateOnly = sub.time?.split(",")[0] || sub.time || "Recent";
+    const cutoffRes = evaluateCutoffStatus(sub.score, test.totalMarks, test);
+    const scoreHidden = test.scoreVis === "hide";
 
     const safeName = escapeHtmlText(sub.name || "Candidate");
     const safeTitle = escapeHtmlText(test.title || "Assessment");
@@ -658,6 +673,18 @@ export default function StudentResults() {
     const safeScore = escapeHtmlText(sub.score);
     const safeTotal = escapeHtmlText(test.totalMarks);
     const safePct = escapeHtmlText(pct);
+    const safeVerdict = escapeHtmlText(
+      cutoffRes ? cutoffRes.label : pct >= 40 ? "Qualified" : "Disqualified",
+    );
+    const safeSealVal = scoreHidden
+      ? escapeHtmlText(
+          cutoffRes ? cutoffRes.shortLabel : pct >= 40 ? "PASS" : "FAIL",
+        )
+      : `${safePct}%`;
+    const safeSealTitle = scoreHidden ? "STATUS" : "SCORE";
+    const performanceHtml = scoreHidden
+      ? `Demonstrating verified qualification with outcome <span class="highlight">${safeVerdict}</span>.`
+      : `Demonstrating outstanding academic performance with a score of <span class="highlight">${safeScore} / ${safeTotal}</span> (<span style="color: #185FA5; font-weight: 800; font-size: 20px;">${safePct}%</span>)${cutoffRes ? ` &mdash; <span class="highlight">${safeVerdict}</span>` : ""}.`;
     const safeDocTitle = escapeHtmlText(
       `ExamiTop_Certificate_${sub.roll || sub.name || "Student"}`,
     );
@@ -694,8 +721,7 @@ export default function StudentResults() {
             <div class="name">${safeName}</div>
             <div class="desc">
               for successfully completing the <span class="highlight">${safeTitle}</span> examination on <span class="highlight">${safeDate}</span>.<br><br>
-              Demonstrating outstanding academic performance with a score of <span class="highlight">${safeScore} / ${safeTotal}</span>
-              (<span style="color: #185FA5; font-weight: 800; font-size: 20px;">${safePct}%</span>).
+              ${performanceHtml}
             </div>
             <div class="footer">
               <div class="signature-box">
@@ -708,8 +734,8 @@ export default function StudentResults() {
               </div>
             </div>
             <div class="seal">
-              <span>SCORE</span>
-              <div class="seal-score">${safePct}%</div>
+              <span>${safeSealTitle}</span>
+              <div class="seal-score">${safeSealVal}</div>
               <span style="font-size: 9px; letter-spacing: 1px;">EXAMITOP</span>
             </div>
           </div>

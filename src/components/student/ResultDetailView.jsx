@@ -2,7 +2,7 @@
 "use client";
 import { memo, useMemo, useState } from "react";
 import { AnimatePresence, motion } from "framer-motion";
-import { escapeHtmlText } from "../../lib/examEngine";
+import { escapeHtmlText, evaluateCutoffStatus } from "../../lib/examEngine";
 import { FigureZoomModal } from "./ExamOverlays";
 import QuestionReviewCard from "./QuestionReviewCard";
 import QuestionDeckView from "./QuestionDeckView";
@@ -23,6 +23,12 @@ function printScorecardPdf(test, sub, analytics, leaderboardData, formatQTime) {
   if (typeof document === "undefined") return;
   const pct =
     test.totalMarks > 0 ? Math.round((sub.score / test.totalMarks) * 100) : 0;
+  const cutoffRes = evaluateCutoffStatus(sub.score, test.totalMarks, test);
+  const hiddenVerdict = cutoffRes
+    ? cutoffRes.shortLabel
+    : pct >= 40
+      ? "PASS"
+      : "FAIL";
   const acc =
     analytics.attemptedQs > 0
       ? ((sub.correct / analytics.attemptedQs) * 100).toFixed(1)
@@ -64,7 +70,7 @@ function printScorecardPdf(test, sub, analytics, leaderboardData, formatQTime) {
       </div>
       <div style="text-align:right">
         <div class="brand">Code: #${escapeHtmlText(test.code || "EXAM")}</div>
-        ${test.scoreVis === "hide" ? `<div class="val">${pct >= 40 ? "PASS" : "FAIL"}</div>` : `<div class="val" style="color:#185FA5">${sub.score} / ${test.totalMarks} (${pct}%)</div>`}
+        ${test.scoreVis === "hide" ? `<div class="val">${hiddenVerdict}</div>` : `<div class="val" style="color:#185FA5">${sub.score} / ${test.totalMarks} (${pct}%)${cutoffRes ? ` &bull; ${cutoffRes.label}` : ""}</div>`}
       </div>
     </div>
     <div class="grid">
@@ -120,6 +126,13 @@ const ResultDetailView = memo(function ResultDetailView({
   const scoreHidden = test.scoreVis === "hide";
   const pct =
     test.totalMarks > 0 ? Math.round((sub.score / test.totalMarks) * 100) : 0;
+  const cutoffStatus = evaluateCutoffStatus(sub.score, test.totalMarks, test);
+  const hiddenPass = cutoffStatus ? cutoffStatus.passed : pct >= 40;
+  const hiddenShortLabel = cutoffStatus
+    ? cutoffStatus.shortLabel
+    : hiddenPass
+      ? "PASS"
+      : "FAIL";
   const pctExact =
     test.totalMarks > 0 ? ((sub.score / test.totalMarks) * 100).toFixed(1) : "0.0";
   const accuracyNum =
@@ -364,7 +377,8 @@ const ResultDetailView = memo(function ResultDetailView({
               <span className="hidden md:inline">Print PDF</span>
             </button>
 
-            {pct >= 75 && (
+            {(!cutoffStatus || cutoffStatus.passed) &&
+              (scoreHidden ? Boolean(cutoffStatus) : pct >= 75) && (
               <button
                 type="button"
                 onClick={onGenerateCertificate}
@@ -400,31 +414,41 @@ const ResultDetailView = memo(function ResultDetailView({
                 </span>
                 <span
                   className={`inline-flex items-center gap-1 px-3 py-1 rounded-full text-[11px] font-black shadow-2xs ${
-                    pct >= 75
-                      ? "bg-emerald-600 text-white"
-                      : pct >= 40
-                        ? "bg-teal-600 text-white"
+                    cutoffStatus
+                      ? cutoffStatus.passed
+                        ? "bg-emerald-600 text-white"
                         : "bg-rose-600 text-white"
+                      : pct >= 75
+                        ? "bg-emerald-600 text-white"
+                        : pct >= 40
+                          ? "bg-teal-600 text-white"
+                          : "bg-rose-600 text-white"
                   }`}
                 >
                   <i
                     className={`ti ${
-                      pct >= 75
-                        ? "ti-sparkles text-amber-200"
-                        : pct >= 40
-                          ? "ti-circle-check"
-                          : "ti-trending-up"
+                      cutoffStatus
+                        ? cutoffStatus.passed
+                          ? "ti-circle-check text-emerald-100"
+                          : "ti-circle-x text-rose-100"
+                        : pct >= 75
+                          ? "ti-sparkles text-amber-200"
+                          : pct >= 40
+                            ? "ti-circle-check"
+                            : "ti-trending-up"
                     }`}
                   ></i>
-                  {pct >= 90
-                    ? "Outstanding Mastery"
-                    : pct >= 75
-                      ? "Distinction"
-                      : pct >= 50
-                        ? "Strong Effort"
-                        : pct >= 40
-                          ? "Qualified"
-                          : "Needs Practice"}
+                  {cutoffStatus
+                    ? `${cutoffStatus.label} (≥ ${cutoffStatus.cutoffMarks})`
+                    : pct >= 90
+                      ? "Outstanding Mastery"
+                      : pct >= 75
+                        ? "Distinction"
+                        : pct >= 50
+                          ? "Strong Effort"
+                          : pct >= 40
+                            ? "On Track"
+                            : "Needs Practice"}
                 </span>
               </div>
 
@@ -513,7 +537,7 @@ const ResultDetailView = memo(function ResultDetailView({
                 </div>
                 {scoreHidden ? (
                   <div className="text-2xl sm:text-3xl font-black text-stone-900">
-                    {pct >= 40 ? "PASS" : "FAIL"}
+                    {hiddenShortLabel}
                   </div>
                 ) : (
                   <>
@@ -564,7 +588,7 @@ const ResultDetailView = memo(function ResultDetailView({
                 <div className="absolute inset-0 flex flex-col items-center justify-center text-center px-1">
                   {scoreHidden ? (
                     <span className="text-xs sm:text-sm font-black text-stone-800">
-                      {pct >= 40 ? "PASS" : "FAIL"}
+                      {hiddenShortLabel}
                     </span>
                   ) : (
                     <>

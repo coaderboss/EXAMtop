@@ -365,6 +365,8 @@ export async function POST(req) {
           isPublished: false,
           resultVis: activeTestMeta.resultVis || "instant",
           scoreVis: activeTestMeta.scoreVis || "show",
+          passingMode: activeTestMeta.passingMode || "none",
+          passingValue: activeTestMeta.passingValue ?? null,
           resultPublishTime:
             activeTestMeta.resultVis === "scheduled"
               ? activeTestMeta.resultPublishTime || null
@@ -416,6 +418,8 @@ export async function POST(req) {
           isPublished: false,
           resultVis: activeTestMeta.resultVis || "instant",
           scoreVis: activeTestMeta.scoreVis || "show",
+          passingMode: activeTestMeta.passingMode || "none",
+          passingValue: activeTestMeta.passingValue ?? null,
           resultPublishTime:
             activeTestMeta.resultVis === "scheduled"
               ? activeTestMeta.resultPublishTime || null

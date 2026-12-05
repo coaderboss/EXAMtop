@@ -180,6 +180,17 @@ async function handleRecovery(rawTestId, rawLegacyKey, req) {
         message: "Recovered from split architecture.",
         submissions: [],
         questions,
+        testMetaPatch: testMeta
+          ? {
+              passingMode: testMeta.passingMode || "none",
+              passingValue: testMeta.passingValue ?? null,
+              scoreVis: testMeta.scoreVis || "show",
+              resultVis: testMeta.resultVis || "manual",
+              resultPublishTime: testMeta.resultPublishTime || null,
+              released: testMeta.released === true,
+              totalMarks: testMeta.totalMarks || 100,
+            }
+          : null,
         status: 200,
       };
     }
@@ -188,6 +199,7 @@ async function handleRecovery(rawTestId, rawLegacyKey, req) {
       message: "No legacy test or split questions found.",
       submissions: [],
       questions: [],
+      testMetaPatch: null,
       status: 200,
     };
   }
@@ -290,6 +302,16 @@ async function handleRecovery(rawTestId, rawLegacyKey, req) {
     submissions: parsedSubs,
     questions: parsedQuestions,
     count: parsedSubs.length,
+    testMetaPatch: {
+      passingMode: testData.passingMode || "none",
+      passingValue: testData.passingValue ?? null,
+      scoreVis: testData.scoreVis || "show",
+      resultVis: testData.resultVis || "manual",
+      resultPublishTime: testData.resultPublishTime || null,
+      released:
+        testData.released === true || testData.resultsPublished === true,
+      totalMarks: testData.totalMarks || 100,
+    },
     status: 200,
   };
 }

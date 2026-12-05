@@ -2,7 +2,10 @@
 "use client";
 import { memo, useMemo } from "react";
 import { motion } from "framer-motion";
-import { isExamResultVisible } from "../../lib/examEngine";
+import {
+  isExamResultVisible,
+  evaluateCutoffStatus,
+} from "../../lib/examEngine";
 
 function getSubjectBadge(subject) {
   const s = (subject || "").toLowerCase();
@@ -487,6 +490,11 @@ const ResultsVaultView = memo(function ResultsVaultView({
                 h.test?.scoreVis !== "hide" &&
                 (h.sub?.correct !== undefined || h.sub?.wrong !== undefined);
 
+              const cutoffRes = canViewNow
+                ? evaluateCutoffStatus(validScore, validTotal, h.test)
+                : null;
+              const hiddenPass = cutoffRes ? cutoffRes.passed : pct >= 40;
+
               const statusTheme = canViewNow
                 ? {
                     border: "border-[#CBD5E1] hover:border-[#6BA5DB]",
@@ -591,15 +599,30 @@ const ResultsVaultView = memo(function ResultsVaultView({
                             {h.test?.scoreVis === "hide" ? (
                               <span
                                 className={`text-[10.5px] font-black px-2 py-0.5 rounded-md border ${
-                                  pct >= 40
+                                  hiddenPass
                                     ? "bg-emerald-50 text-emerald-800 border-emerald-200"
                                     : "bg-rose-50 text-rose-800 border-rose-200"
                                 }`}
                               >
-                                {pct >= 40 ? "PASS" : "FAIL"}
+                                {cutoffRes
+                                  ? cutoffRes.shortLabel
+                                  : hiddenPass
+                                    ? "PASS"
+                                    : "FAIL"}
                               </span>
                             ) : (
-                              <div className="flex items-center gap-1.5">
+                              <div className="flex items-center gap-1.5 flex-wrap justify-end">
+                                {cutoffRes && (
+                                  <span
+                                    className={`text-[9.5px] uppercase tracking-wider font-black px-1.5 py-0.5 rounded-md border ${
+                                      cutoffRes.passed
+                                        ? "bg-emerald-50 text-emerald-800 border-emerald-200"
+                                        : "bg-rose-50 text-rose-800 border-rose-200"
+                                    }`}
+                                  >
+                                    {cutoffRes.label}
+                                  </span>
+                                )}
                                 <span className="text-sm sm:text-base font-black text-slate-900 tabular-nums">
                                   {validScore}
                                   <span className="text-xs font-semibold text-slate-500">
@@ -750,10 +773,12 @@ const ResultsVaultView = memo(function ResultsVaultView({
                             </div>
                             <div className="text-xs font-bold text-slate-800 mt-0.5">
                               {h.test?.scoreVis === "hide"
-                                ? pct >= 40
+                                ? hiddenPass
                                   ? "Qualified (Marks Hidden)"
-                                  : "Not Qualified (Hidden)"
-                                : `${validScore} / ${validTotal} (${pct}%)`}
+                                  : "Disqualified (Hidden)"
+                                : cutoffRes
+                                  ? `${validScore} / ${validTotal} (${cutoffRes.label})`
+                                  : `${validScore} / ${validTotal} (${pct}%)`}
                             </div>
                           </div>
                         </div>

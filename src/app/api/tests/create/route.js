@@ -197,7 +197,17 @@ export async function POST(req) {
       testTokenType = finalUser.last_deducted_type || "free";
     }
 
-    // Attach true token type & ownership to metadata (Server overriding client payload)
+    // Attach normalized optional cutoff, true token type & ownership to metadata
+    const pMode =
+      testMetadata.passingMode === "marks" ||
+      testMetadata.passingMode === "percent"
+        ? testMetadata.passingMode
+        : "none";
+    testMetadata.passingMode = pMode;
+    testMetadata.passingValue =
+      pMode === "none"
+        ? null
+        : Number(Number(testMetadata.passingValue).toFixed(2));
     testMetadata.tokenType = testTokenType;
     testMetadata.creatorUid = uid;
     testMetadata.isLocal = false;

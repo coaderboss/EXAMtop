@@ -98,6 +98,15 @@ export function validateQuestionFigure(figureType, figureData) {
   return null;
 }
 
+export function isValidFirebaseKey(val) {
+  return (
+    typeof val === "string" &&
+    val.length > 0 &&
+    val.length <= 128 &&
+    !/[.#$[\]/]/.test(val)
+  );
+}
+
 export function isValidTestId(id) {
   return typeof id === "string" && /^[a-zA-Z0-9_-]{6,64}$/.test(id);
 }
@@ -217,6 +226,23 @@ export function validatePublishMetadata(meta) {
   }
   if (meta.expiryDate && !isFutureTimestamp(meta.expiryDate)) {
     return "Hall intake deadline must be a valid future date and time.";
+  }
+  if (meta.passingMode !== undefined && meta.passingMode !== "none") {
+    const mode = String(meta.passingMode);
+    if (mode !== "marks" && mode !== "percent") {
+      return "Passing cutoff mode must be 'none', 'marks', or 'percent'.";
+    }
+    const rawVal = meta.passingValue;
+    const val =
+      rawVal === "" || rawVal === null || rawVal === undefined
+        ? NaN
+        : Number(rawVal);
+    if (!Number.isFinite(val)) {
+      return "Please provide a valid numeric passing cutoff value.";
+    }
+    if (mode === "percent" && (val < 0 || val > 100)) {
+      return "Passing cutoff percentage must be between 0% and 100%.";
+    }
   }
   return null;
 }

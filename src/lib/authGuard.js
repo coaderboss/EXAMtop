@@ -1,5 +1,8 @@
 // src/lib/authGuard.js
 import { adminDb, adminAuth } from "./firebaseAdmin";
+import { isValidFirebaseKey } from "./securityValidators";
+
+export { isValidFirebaseKey };
 
 /**
  * Validates the caller's identity via Firebase Admin verifyIdToken.

@@ -1,6 +1,9 @@
 import { NextResponse } from "next/server";
 import { adminDb } from "../../../../../lib/firebaseAdmin";
-import { verifyTestOwnerOrAdmin } from "../../../../../lib/authGuard";
+import {
+  verifyTestOwnerOrAdmin,
+  isValidFirebaseKey,
+} from "../../../../../lib/authGuard";
 import { invalidateServerExamCache } from "../../../../../lib/serverExamCache";
 
 export const dynamic = "force-dynamic";
@@ -17,8 +20,26 @@ export async function POST(req) {
       );
     }
 
+    const cleanTestId = String(testId).trim();
+    const cleanLegacyKey = legacyKey ? String(legacyKey).trim() : "";
+    const targetSubKey = String(subKey || studentUid).trim();
+    if (
+      !isValidFirebaseKey(cleanTestId) ||
+      (cleanLegacyKey && !isValidFirebaseKey(cleanLegacyKey)) ||
+      !isValidFirebaseKey(targetSubKey)
+    ) {
+      return NextResponse.json(
+        { success: false, message: "Invalid identifier format." },
+        { status: 400 },
+      );
+    }
+
     // 🛡️ AUTH & AUTHORIZATION CHECK (P0.1 Lockdown)
-    const authResult = await verifyTestOwnerOrAdmin(req, testId, legacyKey);
+    const authResult = await verifyTestOwnerOrAdmin(
+      req,
+      cleanTestId,
+      cleanLegacyKey || cleanTestId,
+    );
     if (!authResult.authorized) {
       return NextResponse.json(
         { success: false, message: authResult.message },
@@ -26,17 +47,15 @@ export async function POST(req) {
       );
     }
 
-    const targetSubKey = subKey || studentUid;
-
     // 1. DELETE FROM EXAMINER STORE
     if (isLegacy) {
-      const activeLegacyKey = legacyKey || testId;
+      const activeLegacyKey = cleanLegacyKey || cleanTestId;
       await adminDb
         .ref(`tests/${activeLegacyKey}/submissions/${targetSubKey}`)
         .remove();
     } else {
       const subSnap = await adminDb
-        .ref(`test_submissions/${testId}/submissions/${targetSubKey}`)
+        .ref(`test_submissions/${cleanTestId}/submissions/${targetSubKey}`)
         .once("value");
       const deletedRoll = subSnap.exists() ? subSnap.val()?.roll : null;
       const deletedRollKey = deletedRoll
@@ -44,45 +63,59 @@ export async function POST(req) {
         : null;
 
       await adminDb
-        .ref(`test_submissions/${testId}/submissions/${targetSubKey}`)
+        .ref(`test_submissions/${cleanTestId}/submissions/${targetSubKey}`)
         .remove();
       await adminDb
-        .ref(`test_submissions/${testId}/score_index/${targetSubKey}`)
+        .ref(`test_submissions/${cleanTestId}/score_index/${targetSubKey}`)
         .remove()
         .catch(() => {});
 
-      if (deletedRollKey && deletedRollKey !== "noroll") {
+      if (deletedRollKey && deletedRollKey !== "noroll" && isValidFirebaseKey(deletedRollKey)) {
         await adminDb
-          .ref(`test_submissions/${testId}/roll_index/${deletedRollKey}`)
+          .ref(`test_submissions/${cleanTestId}/roll_index/${deletedRollKey}`)
           .remove()
           .catch(() => {});
       }
-      if (studentUid || targetSubKey) {
+      const sessionKey = String(studentUid || targetSubKey).trim();
+      if (isValidFirebaseKey(sessionKey)) {
         await adminDb
-          .ref(`exam_sessions/${testId}/${studentUid || targetSubKey}`)
+          .ref(`exam_sessions/${cleanTestId}/${sessionKey}`)
           .remove()
           .catch(() => {});
       }
 
       // Submit count safely reduce karo
-      const countRef = adminDb.ref(`tests_metadata/${testId}/submissionCount`);
+      const countRef = adminDb.ref(`tests_metadata/${cleanTestId}/submissionCount`);
       await countRef.transaction((count) => Math.max((count || 0) - 1, 0));
-      invalidateServerExamCache(`leaderboard_bundle:${testId}`);
+      invalidateServerExamCache(`leaderboard_bundle:${cleanTestId}`);
     }
+    invalidateServerExamCache(`eval_paper:${cleanTestId}`);
 
     // 2. GHOST BOUNCER CURE: Wipe the student's personal receipt!
-    const safeRollKey = studentUid && studentUid !== "anonymous" 
-      ? studentUid 
-      : (subKey ? subKey.trim().toLowerCase().replace(/\./g, "_") : null);
+    const safeRollKey = studentUid && studentUid !== "anonymous"
+      ? String(studentUid).trim()
+      : (subKey ? String(subKey).trim().toLowerCase().replace(/\./g, "_") : null);
 
-    const targetStudentKeys = [studentUid, subKey, safeRollKey].filter(Boolean);
+    const targetStudentKeys = Array.from(
+      new Set(
+        [studentUid, subKey, safeRollKey]
+          .filter(Boolean)
+          .map((k) => String(k).trim())
+          .filter(isValidFirebaseKey),
+      ),
+    );
     for (const key of targetStudentKeys) {
-      await adminDb.ref(`user_submissions/${key}/${testId}`).remove();
-      await adminDb.ref(`user_submissions/${encodeURIComponent(key)}/${testId}`).remove();
-      
-      if (isLegacy && legacyKey) {
-        await adminDb.ref(`user_submissions/${key}/${legacyKey}`).remove();
-        await adminDb.ref(`user_submissions/${encodeURIComponent(key)}/${legacyKey}`).remove();
+      await adminDb.ref(`user_submissions/${key}/${cleanTestId}`).remove();
+      const encodedKey = encodeURIComponent(key);
+      if (encodedKey !== key && isValidFirebaseKey(encodedKey)) {
+        await adminDb.ref(`user_submissions/${encodedKey}/${cleanTestId}`).remove();
+      }
+
+      if (isLegacy && cleanLegacyKey) {
+        await adminDb.ref(`user_submissions/${key}/${cleanLegacyKey}`).remove();
+        if (encodedKey !== key && isValidFirebaseKey(encodedKey)) {
+          await adminDb.ref(`user_submissions/${encodedKey}/${cleanLegacyKey}`).remove();
+        }
       }
     }
 

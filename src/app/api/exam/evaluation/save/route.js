@@ -1,6 +1,9 @@
 import { NextResponse } from "next/server";
 import { adminDb } from "../../../../../lib/firebaseAdmin";
-import { verifyTestOwnerOrAdmin } from "../../../../../lib/authGuard";
+import {
+  verifyTestOwnerOrAdmin,
+  isValidFirebaseKey,
+} from "../../../../../lib/authGuard";
 import { invalidateServerExamCache } from "../../../../../lib/serverExamCache";
 
 export const dynamic = "force-dynamic";
@@ -16,6 +19,15 @@ export async function POST(req) {
         { status: 400 },
       );
     }
+    if (
+      !isValidFirebaseKey(String(testId)) ||
+      (legacyKey && !isValidFirebaseKey(String(legacyKey)))
+    ) {
+      return NextResponse.json(
+        { success: false, message: "Invalid exam identifier format." },
+        { status: 400 },
+      );
+    }
 
     // 🛡️ AUTH & AUTHORIZATION CHECK (P0.1 Lockdown)
     const authResult = await verifyTestOwnerOrAdmin(req, testId, legacyKey);
@@ -27,10 +39,24 @@ export async function POST(req) {
     }
 
     const cleanSub = JSON.parse(JSON.stringify(newSubPayload));
+    const scoreNum = Number(cleanSub.score ?? 0);
+    if (!Number.isFinite(scoreNum) || Math.abs(scoreNum) > 100000) {
+      return NextResponse.json(
+        { success: false, message: "Score value is out of valid numeric bounds." },
+        { status: 400 },
+      );
+    }
+    cleanSub.score = Number(scoreNum.toFixed(2));
     cleanSub.evaluated = true;
 
     const updates = {};
-    const targetSubKey = subKey || studentKey || cleanSub.uid;
+    const targetSubKey = String(subKey || studentKey || cleanSub.uid || "").trim();
+    if (!isValidFirebaseKey(targetSubKey)) {
+      return NextResponse.json(
+        { success: false, message: "Invalid submission key format." },
+        { status: 400 },
+      );
+    }
 
     let targetIsLegacy = isLegacy;
     if (targetIsLegacy === undefined || targetIsLegacy === null) {
@@ -57,8 +83,11 @@ export async function POST(req) {
       studentKey,
       cleanSub.uid,
       cleanSub.studentKey,
-    ].filter(Boolean);
-    if (candidateKeys.length === 0 && targetSubKey) {
+    ]
+      .filter(Boolean)
+      .map((k) => String(k).trim())
+      .filter(isValidFirebaseKey);
+    if (candidateKeys.length === 0 && isValidFirebaseKey(targetSubKey)) {
       candidateKeys.push(targetSubKey);
     }
     const targetStudentKeys = Array.from(new Set(candidateKeys));
@@ -103,6 +132,7 @@ export async function POST(req) {
 
     await adminDb.ref().update(updates);
     invalidateServerExamCache(`leaderboard_bundle:${testId}`);
+    invalidateServerExamCache(`eval_paper:${testId}`);
 
     return NextResponse.json({
       success: true,

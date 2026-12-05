@@ -1,6 +1,10 @@
 import { NextResponse } from "next/server";
 import { adminDb } from "../../../../../lib/firebaseAdmin";
-import { verifyTestOwnerOrAdmin } from "../../../../../lib/authGuard";
+import {
+  verifyTestOwnerOrAdmin,
+  isValidFirebaseKey,
+} from "../../../../../lib/authGuard";
+import { invalidateServerExamCache } from "../../../../../lib/serverExamCache";
 
 export const dynamic = "force-dynamic";
 
@@ -16,8 +20,26 @@ export async function POST(req) {
       );
     }
 
+    const cleanTestId = String(testId).trim();
+    const cleanLegacyKey = legacyKey ? String(legacyKey).trim() : "";
+    const targetSubKey = String(subKey || studentKey).trim();
+    if (
+      !isValidFirebaseKey(cleanTestId) ||
+      (cleanLegacyKey && !isValidFirebaseKey(cleanLegacyKey)) ||
+      !isValidFirebaseKey(targetSubKey)
+    ) {
+      return NextResponse.json(
+        { success: false, message: "Invalid identifier format." },
+        { status: 400 },
+      );
+    }
+
     // 🛡️ AUTH & AUTHORIZATION CHECK (P0.1 Lockdown)
-    const authResult = await verifyTestOwnerOrAdmin(req, testId, legacyKey);
+    const authResult = await verifyTestOwnerOrAdmin(
+      req,
+      cleanTestId,
+      cleanLegacyKey || cleanTestId,
+    );
     if (!authResult.authorized) {
       return NextResponse.json(
         { success: false, message: authResult.message },
@@ -29,30 +51,34 @@ export async function POST(req) {
     const updates = {};
 
     // 1. Update in Examiner's Submission Ledger
-    const targetSubKey = subKey || studentKey;
     if (isLegacy) {
-      const activeLegacyKey = legacyKey || testId;
+      const activeLegacyKey = cleanLegacyKey || cleanTestId;
       updates[
         `tests/${activeLegacyKey}/submissions/${targetSubKey}/isPublished`
       ] = newPublishStatus;
     } else {
       updates[
-        `test_submissions/${testId}/submissions/${targetSubKey}/isPublished`
+        `test_submissions/${cleanTestId}/submissions/${targetSubKey}/isPublished`
       ] = newPublishStatus;
     }
 
     // 2. Update in Student's Personal Ledger (user_submissions)
-    const targetStudentKeys = [studentKey, subKey].filter(Boolean);
-    for (const key of targetStudentKeys) {
-      updates[`user_submissions/${key}/${testId}/isPublished`] =
+    const targetStudentKeys = [studentKey, subKey]
+      .filter(Boolean)
+      .map((k) => String(k).trim())
+      .filter(isValidFirebaseKey);
+    const uniqueStudentKeys = Array.from(new Set(targetStudentKeys));
+    for (const key of uniqueStudentKeys) {
+      updates[`user_submissions/${key}/${cleanTestId}/isPublished`] =
         newPublishStatus;
-      if (isLegacy && legacyKey) {
-        updates[`user_submissions/${key}/${legacyKey}/isPublished`] =
+      if (isLegacy && cleanLegacyKey) {
+        updates[`user_submissions/${key}/${cleanLegacyKey}/isPublished`] =
           newPublishStatus;
       }
     }
 
     await adminDb.ref().update(updates);
+    invalidateServerExamCache(`eval_paper:${cleanTestId}`);
 
     return NextResponse.json({
       success: true,

@@ -1,6 +1,9 @@
 import { NextResponse } from "next/server";
 import { adminDb } from "../../../../../lib/firebaseAdmin";
-import { verifyTestOwnerOrAdmin } from "../../../../../lib/authGuard";
+import {
+  verifyTestOwnerOrAdmin,
+  isValidFirebaseKey,
+} from "../../../../../lib/authGuard";
 import { invalidateServerExamCache } from "../../../../../lib/serverExamCache";
 
 export const dynamic = "force-dynamic";
@@ -20,6 +23,15 @@ export async function POST(req) {
           success: false,
           message: "Missing testId or valid submissions array",
         },
+        { status: 400 },
+      );
+    }
+    if (
+      !isValidFirebaseKey(String(testId)) ||
+      (legacyKey && !isValidFirebaseKey(String(legacyKey)))
+    ) {
+      return NextResponse.json(
+        { success: false, message: "Invalid exam identifier format." },
         { status: 400 },
       );
     }
@@ -48,8 +60,13 @@ export async function POST(req) {
       if (!rawSub) return;
 
       const sub = JSON.parse(JSON.stringify(rawSub));
-      const targetKey =
-        sub.fbKey || sub.studentKey || sub.uid || idx.toString();
+      const scoreNum = Number(sub.score ?? 0);
+      if (!Number.isFinite(scoreNum) || Math.abs(scoreNum) > 100000) return;
+      sub.score = Number(scoreNum.toFixed(2));
+      const targetKey = String(
+        sub.fbKey || sub.studentKey || sub.uid || idx.toString(),
+      ).trim();
+      if (!isValidFirebaseKey(targetKey)) return;
 
       // 1. Update in Examiner Store
       if (targetIsLegacy) {
@@ -62,8 +79,11 @@ export async function POST(req) {
       }
 
       // 2. Update in Student Receipt (user_submissions)
-      const candidateKeys = [sub.uid, sub.studentKey].filter(Boolean);
-      if (candidateKeys.length === 0 && targetKey) {
+      const candidateKeys = [sub.uid, sub.studentKey]
+        .filter(Boolean)
+        .map((k) => String(k).trim())
+        .filter(isValidFirebaseKey);
+      if (candidateKeys.length === 0 && isValidFirebaseKey(targetKey)) {
         candidateKeys.push(targetKey);
       }
       const targetStudentKeys = Array.from(new Set(candidateKeys));
@@ -116,6 +136,7 @@ export async function POST(req) {
       await adminDb.ref().update(chunk);
     }
     invalidateServerExamCache(`leaderboard_bundle:${testId}`);
+    invalidateServerExamCache(`eval_paper:${testId}`);
 
     return NextResponse.json({
       success: true,

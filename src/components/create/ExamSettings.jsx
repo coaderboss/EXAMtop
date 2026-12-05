@@ -44,6 +44,10 @@ export default function ExamSettings({
   setResultPublishTime,
   scoreVis,
   setScoreVis,
+  passingMode = "none",
+  setPassingMode,
+  passingValue = "",
+  setPassingValue,
 }) {
   return (
     <div className="max-w-4xl mx-auto space-y-5 animate-[fadeIn_0.2s_ease]">
@@ -662,6 +666,71 @@ export default function ExamSettings({
               <option value="hide">Hide Total Marks (Pass/Fail Only)</option>
             </select>
           </div>
+
+          {typeof setPassingMode === "function" && (
+            <div className="sm:col-span-2 p-3.5 rounded-xl bg-slate-50 border border-slate-200 space-y-2.5">
+              <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2">
+                <div>
+                  <label className="text-xs font-bold text-slate-800 block">
+                    Passing / Qualification Cutoff (Optional)
+                  </label>
+                  <span className="text-[11px] text-slate-500 font-medium">
+                    Leave Off if you don&apos;t need Qualified / Disqualified badges.
+                  </span>
+                </div>
+                <div className="flex bg-white p-1 rounded-xl border border-slate-200 w-fit">
+                  {[
+                    { id: "none", label: "Off" },
+                    { id: "marks", label: "Marks" },
+                    { id: "percent", label: "Percent %" },
+                  ].map((m) => (
+                    <button
+                      key={m.id}
+                      type="button"
+                      onClick={() => {
+                        setPassingMode(m.id);
+                        if (m.id === "none" && setPassingValue) {
+                          setPassingValue("");
+                        }
+                      }}
+                      className={`px-3 py-1 rounded-lg text-xs font-bold transition-all cursor-pointer ${
+                        (passingMode || "none") === m.id
+                          ? "bg-blue-600 text-white shadow-2xs"
+                          : "text-slate-600 hover:text-slate-900"
+                      }`}
+                    >
+                      {m.label}
+                    </button>
+                  ))}
+                </div>
+              </div>
+
+              {passingMode && passingMode !== "none" && setPassingValue && (
+                <div className="flex flex-wrap items-center gap-2.5 pt-1">
+                  <div className="flex items-center gap-1.5 bg-white px-3 py-1.5 rounded-xl border border-slate-200">
+                    <input
+                      type="number"
+                      step="any"
+                      min={passingMode === "percent" ? 0 : undefined}
+                      max={passingMode === "percent" ? 100 : undefined}
+                      value={passingValue ?? ""}
+                      onChange={(e) => setPassingValue(e.target.value)}
+                      placeholder={passingMode === "percent" ? "e.g. 40" : "e.g. 35"}
+                      className="w-24 bg-transparent text-xs font-extrabold text-slate-900 outline-none"
+                    />
+                    <span className="text-xs font-bold text-slate-500">
+                      {passingMode === "percent" ? "%" : "Marks"}
+                    </span>
+                  </div>
+                  <span className="text-[11px] font-semibold text-slate-500">
+                    {passingMode === "percent"
+                      ? `Score ≥ ${passingValue || 0}% qualifies (${Math.round(((autoSyncMarks ? calculatedExpectedMarks : Number(totalMarks || 100)) * Number(passingValue || 0)) / 100)} Marks)`
+                      : `Score ≥ ${passingValue || 0} Marks qualifies`}
+                  </span>
+                </div>
+              )}
+            </div>
+          )}
         </div>
       </div>
     </div>

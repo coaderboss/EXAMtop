@@ -87,6 +87,8 @@ export default function CreateTest() {
   const [access, setAccess] = useState("code");
   const [resultVis, setResultVis] = useState("instant");
   const [scoreVis, setScoreVis] = useState("show");
+  const [passingMode, setPassingMode] = useState("none");
+  const [passingValue, setPassingValue] = useState("");
   const [resultPublishTime, setResultPublishTime] = useState("");
   const [allowChange, setAllowChange] = useState(true);
   const [showPalette, setShowPalette] = useState(true);
@@ -320,6 +322,12 @@ export default function CreateTest() {
     setAccess(draft.access || "code");
     setResultVis(draft.resultVis || "instant");
     setScoreVis(draft.scoreVis || "show");
+    setPassingMode(draft.passingMode || "none");
+    setPassingValue(
+      draft.passingValue !== undefined && draft.passingValue !== null
+        ? String(draft.passingValue)
+        : "",
+    );
     setResultPublishTime(draft.resultPublishTime || "");
 
     if (draft.toggles) {
@@ -470,6 +478,8 @@ export default function CreateTest() {
       access,
       resultVis,
       scoreVis,
+      passingMode,
+      passingValue,
       resultPublishTime,
       toggles: {
         change: allowChange,
@@ -512,6 +522,8 @@ export default function CreateTest() {
     access,
     resultVis,
     scoreVis,
+    passingMode,
+    passingValue,
     resultPublishTime,
     allowChange,
     showPalette,
@@ -1118,6 +1130,40 @@ export default function CreateTest() {
       }
     }
 
+    const cleanPassingMode = passingMode || "none";
+    const parsedPassingNum =
+      cleanPassingMode === "none" ? null : Number(passingValue);
+    if (cleanPassingMode !== "none") {
+      if (
+        passingValue === "" ||
+        passingValue === null ||
+        passingValue === undefined ||
+        !Number.isFinite(parsedPassingNum)
+      ) {
+        setActiveTab("settings");
+        setHasReviewedSettings(true);
+        setSysAlert({
+          title: "Invalid Passing Cutoff",
+          msg: "Please enter a valid passing cutoff or switch Cutoff to Off.",
+          type: "warning",
+        });
+        return;
+      }
+      if (
+        cleanPassingMode === "percent" &&
+        (parsedPassingNum < 0 || parsedPassingNum > 100)
+      ) {
+        setActiveTab("settings");
+        setHasReviewedSettings(true);
+        setSysAlert({
+          title: "Invalid Cutoff %",
+          msg: "Passing percentage must be between 0% and 100%.",
+          type: "warning",
+        });
+        return;
+      }
+    }
+
     for (let i = 0; i < qList.length; i++) {
       const q = qList[i];
       const qErr = validateQuestionItem(q, i);
@@ -1210,6 +1256,11 @@ export default function CreateTest() {
       access,
       resultVis,
       scoreVis,
+      passingMode: cleanPassingMode,
+      passingValue:
+        cleanPassingMode === "none"
+          ? null
+          : Number(parsedPassingNum.toFixed(2)),
       resultPublishTime: resultVis === "scheduled" ? resultPublishTime : null,
       allowChange,
       showPalette,
@@ -1871,6 +1922,10 @@ export default function CreateTest() {
               setResultPublishTime={setResultPublishTime}
               scoreVis={scoreVis}
               setScoreVis={setScoreVis}
+              passingMode={passingMode}
+              setPassingMode={setPassingMode}
+              passingValue={passingValue}
+              setPassingValue={setPassingValue}
             />
           )}
 
