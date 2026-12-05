@@ -1,128 +1,218 @@
 import { NextResponse } from "next/server";
 import { adminDb } from "../../../../lib/firebaseAdmin";
+import { verifyCaller } from "../../../../lib/authGuard";
+import {
+  coalesceCachedFetch,
+  getClientIp,
+  isInvalidCodeRateLimited,
+  recordInvalidCodeAttempt,
+} from "../../../../lib/serverExamCache";
 
 export const dynamic = "force-dynamic";
 
-export async function GET(req) {
-  try {
-    const { searchParams } = new URL(req.url);
-    const code = searchParams.get("code");
+function sanitizeQuestionForCandidate(q) {
+  if (!q || typeof q !== "object") return q;
+  const {
+    correct,
+    correctInt,
+    explanation,
+    answer,
+    solution,
+    ...safeQ
+  } = q;
+  return safeQ;
+}
 
-    if (!code) {
+/**
+ * Records an immutable candidate start timestamp in RTDB the first time they start an exam.
+ * Prevents local clock manipulation or payload timeTaken spoofing on /api/evaluate.
+ */
+export async function POST(req) {
+  try {
+    const authResult = await verifyCaller(req);
+    if (!authResult.authorized) {
       return NextResponse.json(
-        { success: false, message: "Test Code missing." },
+        { success: false, message: authResult.message },
+        { status: authResult.status || 401 },
+      );
+    }
+
+    const body = await req.json().catch(() => null);
+    const testId = body?.testId ? String(body.testId).trim() : "";
+    if (!testId || /[.#$[\]/]/.test(testId)) {
+      return NextResponse.json(
+        { success: false, message: "Valid testId is required." },
         { status: 400 },
       );
     }
 
-    let testMeta = null;
-    let isLegacy = false;
-
-    // 1. Find Metadata (NEW ARCHITECTURE)
-    const metaQuery = adminDb
-      .ref("tests_metadata")
-      .orderByChild("code")
-      .equalTo(code.toUpperCase());
-    const metaSnap = await metaQuery.once("value");
-
-    if (metaSnap.exists()) {
-      const metaVal = metaSnap.val();
-      const entry =
-        Object.entries(metaVal).find(
-          ([k, v]) => v?.code === code.toUpperCase(),
-        ) || Object.entries(metaVal)[0];
-      testMeta = { ...entry[1], id: entry[1]?.id || entry[0], dbKey: entry[0] };
-    } else {
-      // 2. THE GOD MODE FALLBACK: Check Legacy with Case-Insensitive Logic
-      let oldSnap = await adminDb
-        .ref("tests")
-        .orderByChild("code")
-        .equalTo(code)
-        .once("value");
-
-      // 🔥 FIX: Agar Uppercase se nahi mila, toh Lowercase me check karo!
-      if (!oldSnap.exists()) {
-        oldSnap = await adminDb
-          .ref("tests")
-          .orderByChild("code")
-          .equalTo(code.toLowerCase())
-          .once("value");
+    const sessionRef = adminDb.ref(
+      `exam_sessions/${testId}/${authResult.callerUid}`,
+    );
+    const now = Date.now();
+    const { snapshot } = await sessionRef.transaction((currentData) => {
+      if (currentData && currentData.startedAt) {
+        return currentData; // Preserve original start timestamp immutably
       }
+      return {
+        uid: authResult.callerUid,
+        startedAt: now,
+      };
+    });
 
-      // 🔥 FIX: Strict Type Resolution for ID lookup (String vs Number fallback)
-      if (!oldSnap.exists()) {
-        oldSnap = await adminDb
-          .ref("tests")
-          .orderByChild("id")
-          .equalTo(String(code))
-          .once("value");
+    const startedAt = snapshot?.val()?.startedAt || now;
+    return NextResponse.json({ success: true, startedAt, serverNow: Date.now() });
+  } catch (error) {
+    console.error("Exam session start error:", error);
+    return NextResponse.json(
+      { success: false, message: "Server Error" },
+      { status: 500 },
+    );
+  }
+}
 
-        if (!oldSnap.exists() && !isNaN(Number(code))) {
-          oldSnap = await adminDb
-            .ref("tests")
-            .orderByChild("id")
-            .equalTo(Number(code))
-            .once("value");
-        }
-      }
-
-      if (oldSnap.exists()) {
-        const oldData = oldSnap.val();
-        if (Array.isArray(oldData)) {
-          testMeta = oldData.find(
-            (t) =>
-              t?.code?.toUpperCase() === code.toUpperCase() ||
-              String(t?.id) === String(code),
-          );
-        } else {
-          const entry =
-            Object.entries(oldData).find(
-              ([k, v]) =>
-                v?.code?.toUpperCase() === code.toUpperCase() ||
-                String(v?.id) === String(code),
-            ) || Object.entries(oldData)[0];
-          if (entry) {
-            testMeta = {
-              ...entry[1],
-              id: entry[1]?.id || entry[0],
-              dbKey: entry[0],
-            };
-          }
-        }
-        isLegacy = true;
-      }
+export async function GET(req) {
+  try {
+    const clientIp = getClientIp(req);
+    if (isInvalidCodeRateLimited(clientIp, 30)) {
+      return NextResponse.json(
+        {
+          success: false,
+          message: "Too many invalid test code attempts. Please wait a minute and retry.",
+        },
+        { status: 429 },
+      );
     }
 
-    if (!testMeta) {
+    const { searchParams } = new URL(req.url);
+    const rawCode = searchParams.get("code");
+    const code = rawCode ? String(rawCode).trim() : "";
+
+    if (!code || code.length > 64 || /[.#$[\]/]/.test(code)) {
+      return NextResponse.json(
+        { success: false, message: "Test Code missing or invalid." },
+        { status: 400 },
+      );
+    }
+
+    const codeKey = code.toUpperCase();
+    const safeTestObj = await coalesceCachedFetch(
+      `fetch_code:${codeKey}`,
+      15_000,
+      async () => {
+        let testMeta = null;
+        let isLegacy = false;
+
+        // 1. Find Metadata (NEW ARCHITECTURE)
+        const metaQuery = adminDb
+          .ref("tests_metadata")
+          .orderByChild("code")
+          .equalTo(codeKey);
+        const metaSnap = await metaQuery.once("value");
+
+        if (metaSnap.exists()) {
+          const metaVal = metaSnap.val();
+          const entry =
+            Object.entries(metaVal).find(([, v]) => v?.code === codeKey) ||
+            Object.entries(metaVal)[0];
+          testMeta = {
+            ...entry[1],
+            id: entry[1]?.id || entry[0],
+            dbKey: entry[0],
+          };
+        } else {
+          // 2. Fallback: Check Legacy with Case-Insensitive & Type-Safe Logic
+          let oldSnap = await adminDb
+            .ref("tests")
+            .orderByChild("code")
+            .equalTo(code)
+            .once("value");
+
+          if (!oldSnap.exists()) {
+            oldSnap = await adminDb
+              .ref("tests")
+              .orderByChild("code")
+              .equalTo(code.toLowerCase())
+              .once("value");
+          }
+
+          if (!oldSnap.exists()) {
+            oldSnap = await adminDb
+              .ref("tests")
+              .orderByChild("id")
+              .equalTo(String(code))
+              .once("value");
+
+            if (!oldSnap.exists() && !isNaN(Number(code))) {
+              oldSnap = await adminDb
+                .ref("tests")
+                .orderByChild("id")
+                .equalTo(Number(code))
+                .once("value");
+            }
+          }
+
+          if (oldSnap.exists()) {
+            const oldData = oldSnap.val();
+            if (Array.isArray(oldData)) {
+              testMeta = oldData.find(
+                (t) =>
+                  t?.code?.toUpperCase() === codeKey ||
+                  String(t?.id) === String(code),
+              );
+            } else {
+              const entry =
+                Object.entries(oldData).find(
+                  ([, v]) =>
+                    v?.code?.toUpperCase() === codeKey ||
+                    String(v?.id) === String(code),
+                ) || Object.entries(oldData)[0];
+              if (entry) {
+                testMeta = {
+                  ...entry[1],
+                  id: entry[1]?.id || entry[0],
+                  dbKey: entry[0],
+                };
+              }
+            }
+            isLegacy = true;
+          }
+        }
+
+        if (!testMeta) return null;
+
+        // 3. Fetch Questions Safely
+        let rawQuestions = [];
+        if (!isLegacy) {
+          const qSnap = await adminDb
+            .ref(`test_questions/${testMeta.id}`)
+            .once("value");
+          rawQuestions = qSnap.exists() ? qSnap.val().questions || [] : [];
+        } else {
+          rawQuestions = testMeta.questions || [];
+        }
+
+        // 4. Server-Side Stripping (Defense-in-Depth: strips answer keys & solutions)
+        const secureQuestions = rawQuestions.map(sanitizeQuestionForCandidate);
+
+        const safeObj = { ...testMeta, questions: secureQuestions };
+        delete safeObj.submissions;
+        return safeObj;
+      },
+    );
+
+    if (!safeTestObj) {
+      recordInvalidCodeAttempt(clientIp);
       return NextResponse.json(
         { success: false, message: "Invalid Test Code." },
         { status: 404 },
       );
     }
 
-    // 3. Fetch Questions Safely
-    let rawQuestions = [];
-    if (!isLegacy) {
-      const qSnap = await adminDb
-        .ref(`test_questions/${testMeta.id}`)
-        .once("value");
-      rawQuestions = qSnap.exists() ? qSnap.val().questions || [] : [];
-    } else {
-      rawQuestions = testMeta.questions || [];
-    }
-
-    // 4. Server-Side Stripping
-    const secureQuestions = rawQuestions.map((q) => {
-      const { correct, correctInt, explanation, ...safeQ } = q;
-      return safeQ;
-    });
-
-    const safeTestObj = { ...testMeta, questions: secureQuestions };
-
-    // Prevent massive payloads for legacy tests
-    if (isLegacy) delete safeTestObj.submissions;
-
-    return NextResponse.json({ success: true, testObj: safeTestObj });
+    return NextResponse.json(
+      { success: true, testObj: safeTestObj },
+      { headers: { "Cache-Control": "no-store" } },
+    );
   } catch (error) {
     console.error("Secure Exam Fetch Error:", error);
     return NextResponse.json(

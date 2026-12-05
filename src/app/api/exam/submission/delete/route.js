@@ -34,9 +34,30 @@ export async function POST(req) {
         .ref(`tests/${activeLegacyKey}/submissions/${targetSubKey}`)
         .remove();
     } else {
+      const subSnap = await adminDb
+        .ref(`test_submissions/${testId}/submissions/${targetSubKey}`)
+        .once("value");
+      const deletedRoll = subSnap.exists() ? subSnap.val()?.roll : null;
+      const deletedRollKey = deletedRoll
+        ? encodeURIComponent(String(deletedRoll).trim().toLowerCase()).replace(/\./g, "_")
+        : null;
+
       await adminDb
         .ref(`test_submissions/${testId}/submissions/${targetSubKey}`)
         .remove();
+
+      if (deletedRollKey && deletedRollKey !== "noroll") {
+        await adminDb
+          .ref(`test_submissions/${testId}/roll_index/${deletedRollKey}`)
+          .remove()
+          .catch(() => {});
+      }
+      if (studentUid || targetSubKey) {
+        await adminDb
+          .ref(`exam_sessions/${testId}/${studentUid || targetSubKey}`)
+          .remove()
+          .catch(() => {});
+      }
 
       // Submit count safely reduce karo
       const countRef = adminDb.ref(`tests_metadata/${testId}/submissionCount`);

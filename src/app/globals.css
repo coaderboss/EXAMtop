@@ -2541,19 +2541,20 @@ mjx-container[display="true"]::-webkit-scrollbar {
 .q-area-scroll {
   flex: 1;
   padding-bottom: 90px; /* Space for fixed mobile footer */
+  overflow-anchor: none;
 }
 
-/*   FIX 1: FOOLPROOF FIXED FOOTER FOR MOBILE (No Fluctuation)   */
+/*   FIX 1: FOOLPROOF FIXED FOOTER FOR MOBILE (Eye-Comfort Ceramic + Safe Area)   */
 .q-area-footer {
   position: fixed;
   bottom: 0;
   left: 0;
   right: 0;
-  background: var(--color-background-primary);
-  padding: 1rem;
-  border-top: 1px solid var(--color-border-secondary);
+  background: rgba(252, 253, 254, 0.96);
+  padding: 0.75rem 1rem max(0.75rem, env(safe-area-inset-bottom));
+  border-top: 1px solid #cbd5e1;
   z-index: 90;
-  box-shadow: 0 -4px 20px rgba(0, 0, 0, 0.05);
+  box-shadow: 0 -6px 24px rgba(15, 23, 42, 0.08);
 }
 
 /*   FIX 2: REMOVE BROWSER DEFAULT BLACK FOCUS RING IN LAPTOP   */
@@ -2601,7 +2602,9 @@ mjx-container[display="true"]::-webkit-scrollbar {
     bottom: 0;
     left: 0;
     right: 0;
-    padding: 1rem 15px 0.5rem 0;
+    background: transparent;
+    border-top: none;
+    padding: 0.75rem 15px 0.35rem 0;
     box-shadow: none;
   }
   .desktop-palette {
@@ -2682,7 +2685,7 @@ mjx-container[display="true"]::-webkit-scrollbar {
   z-index: 9999;
   pointer-events: none;
   overflow: hidden;
-  background: rgba(37, 99, 235, 0.14);
+  background: rgba(24, 95, 165, 0.14);
 }
 
 .examitop-sync-bar::after {
@@ -2690,6 +2693,6 @@ mjx-container[display="true"]::-webkit-scrollbar {
   display: block;
   width: 42%;
   height: 100%;
-  background: linear-gradient(90deg, transparent, #2563eb, #4f46e5, transparent);
+  background: linear-gradient(90deg, transparent, #185fa5, #0d9488, transparent);
   animation: examitopSyncSlide 1.15s cubic-bezier(0.4, 0, 0.2, 1) infinite;
 }
