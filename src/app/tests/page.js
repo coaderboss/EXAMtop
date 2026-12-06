@@ -778,24 +778,41 @@ export default function ManageTests() {
     return () => clearTimeout(timer);
   }, [nextScheduleMs]);
 
-  // Fetch Followers Count on Mount (OPTIMIZED & SECURE)
+  // Fetch Followers Count on Mount (PRIVACY-SAFE SERVER RECONCILED + RTDB FALLBACK)
   useEffect(() => {
     if (currentUser?.uid && (userRole === "examiner" || userRole === "admin")) {
+      let cancelled = false;
       const fetchFollowers = async () => {
         try {
-          // 🛡️ PII LEAK FIXED: Direct read from educator's profile, no full DB download!
-          const snap = await get(ref(database, `users/${currentUser.uid}`));
-          if (snap.exists()) {
+          const [snap, followerRes] = await Promise.all([
+            get(ref(database, `users/${currentUser.uid}`)).catch(() => null),
+            !isOffline
+              ? authFetchJson("/api/examiner/followers-count", {}).catch(
+                  () => null,
+                )
+              : Promise.resolve(null),
+          ]);
+          if (cancelled) return;
+          if (
+            followerRes?.res?.ok &&
+            typeof followerRes?.data?.followerCount === "number"
+          ) {
+            setFollowerCount(followerRes.data.followerCount);
+          } else if (snap && snap.exists()) {
             const data = snap.val();
-            setFollowerCount(data.followerCount || 0);
+            setFollowerCount(Number(data.followerCount) || 0);
           }
         } catch (e) {
           console.error("Error fetching followers", e);
         }
       };
       fetchFollowers();
+      return () => {
+        cancelled = true;
+      };
     }
-  }, [currentUser, userRole]);
+    return undefined;
+  }, [currentUser, userRole, isOffline]);
 
   useSilentRefreshHandler("vault_page_silent_sync", async () => {
     if (isOffline || !currentUser?.uid) return;
@@ -804,11 +821,19 @@ export default function ManageTests() {
       const tasks = [];
       if (userRole === "examiner" || userRole === "admin") {
         tasks.push(
-          get(ref(database, `users/${currentUser.uid}`)).then((snap) => {
-            if (snap.exists()) {
-              setFollowerCount(snap.val().followerCount || 0);
-            }
-          }),
+          authFetchJson("/api/examiner/followers-count", {})
+            .then(({ res, data }) => {
+              if (res?.ok && typeof data?.followerCount === "number") {
+                setFollowerCount(data.followerCount);
+              }
+            })
+            .catch(() =>
+              get(ref(database, `users/${currentUser.uid}`)).then((snap) => {
+                if (snap.exists()) {
+                  setFollowerCount(Number(snap.val().followerCount) || 0);
+                }
+              }),
+            ),
         );
       }
       if (selectedTest?.id && !selectedTest.isLocal) {

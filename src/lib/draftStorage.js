@@ -21,13 +21,14 @@ function openDraftDb() {
   }
   return new Promise((resolve) => {
     let settled = false;
+    let timer = null;
     const finish = (val) => {
       if (settled) return;
       settled = true;
       clearTimeout(timer);
       resolve(val);
     };
-    const timer = setTimeout(() => finish(null), IDB_TIMEOUT_MS);
+    timer = setTimeout(() => finish(null), IDB_TIMEOUT_MS);
 
     try {
       const req = window.indexedDB.open(IDB_NAME, IDB_VERSION);
@@ -61,6 +62,7 @@ async function idbPutDraft(key, draft) {
   if (!db) return false;
   return new Promise((resolve) => {
     let settled = false;
+    let timer = null;
     const finish = (ok) => {
       if (settled) return;
       settled = true;
@@ -72,7 +74,7 @@ async function idbPutDraft(key, draft) {
       }
       resolve(ok);
     };
-    const timer = setTimeout(() => finish(false), IDB_TIMEOUT_MS);
+    timer = setTimeout(() => finish(false), IDB_TIMEOUT_MS);
 
     try {
       const tx = db.transaction(IDB_STORE, "readwrite");
@@ -95,6 +97,7 @@ async function idbGetDraft(key) {
   if (!db) return null;
   return new Promise((resolve) => {
     let settled = false;
+    let timer = null;
     const finish = (val) => {
       if (settled) return;
       settled = true;
@@ -106,7 +109,7 @@ async function idbGetDraft(key) {
       }
       resolve(val);
     };
-    const timer = setTimeout(() => finish(null), IDB_TIMEOUT_MS);
+    timer = setTimeout(() => finish(null), IDB_TIMEOUT_MS);
 
     try {
       const tx = db.transaction(IDB_STORE, "readonly");
@@ -126,6 +129,7 @@ async function idbDeleteDraft(key) {
   if (!db) return false;
   return new Promise((resolve) => {
     let settled = false;
+    let timer = null;
     const finish = (ok) => {
       if (settled) return;
       settled = true;
@@ -137,7 +141,7 @@ async function idbDeleteDraft(key) {
       }
       resolve(ok);
     };
-    const timer = setTimeout(() => finish(false), IDB_TIMEOUT_MS);
+    timer = setTimeout(() => finish(false), IDB_TIMEOUT_MS);
 
     try {
       const tx = db.transaction(IDB_STORE, "readwrite");

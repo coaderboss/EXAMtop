@@ -340,18 +340,20 @@ export const ExamPaletteMobileSheet = memo(function ExamPaletteMobileSheet({
         </div>
 
         <div className="flex-1 overflow-y-auto px-5 py-2 custom-scrollbar">
-          <PaletteGridBody
-            examStats={examStats}
-            visitedQs={visitedQs}
-            curQ={curQ}
-            paletteFilter={paletteFilter}
-            isNavAllowed={isNavAllowed}
-            isMobile
-            onSelectQuestion={(idx) => {
-              onSelectQuestion(idx);
-              onClose();
-            }}
-          />
+          {isOpen && (
+            <PaletteGridBody
+              examStats={examStats}
+              visitedQs={visitedQs}
+              curQ={curQ}
+              paletteFilter={paletteFilter}
+              isNavAllowed={isNavAllowed}
+              isMobile
+              onSelectQuestion={(idx) => {
+                onSelectQuestion(idx);
+                onClose();
+              }}
+            />
+          )}
         </div>
 
         <div className="p-4 bg-[#EFF3F8] border-t border-[#CBD5E1] shrink-0">

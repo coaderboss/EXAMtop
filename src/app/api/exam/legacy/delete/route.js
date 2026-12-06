@@ -47,6 +47,7 @@ export async function POST(req) {
 
     const updates = {};
     let resolvedCode = "";
+    const nowIso = new Date().toISOString();
 
     // 1. Soft-delete in legacy tests node (never overwrite existing creatorUid/uid from caller payload)
     const targetLegacyKey = cleanLegacyKey || cleanTestId;
@@ -56,6 +57,7 @@ export async function POST(req) {
         const legacyVal = legacySnap.val() || {};
         if (legacyVal.code) resolvedCode = String(legacyVal.code).trim().toUpperCase();
         updates[`tests/${targetLegacyKey}/isDeletedByExaminer`] = true;
+        updates[`tests/${targetLegacyKey}/deletedByExaminerAt`] = nowIso;
       }
     }
 
@@ -71,6 +73,7 @@ export async function POST(req) {
           resolvedCode = String(metaVal.code).trim().toUpperCase();
         }
         updates[`tests_metadata/${targetTestId}/isDeletedByExaminer`] = true;
+        updates[`tests_metadata/${targetTestId}/deletedByExaminerAt`] = nowIso;
       }
     }
 
@@ -80,6 +83,7 @@ export async function POST(req) {
 
     invalidateServerExamCache(`eval_paper:${targetTestId}`);
     invalidateServerExamCache(`leaderboard_bundle:${targetTestId}`);
+    invalidateServerExamCache("admin_");
     if (resolvedCode) {
       invalidateServerExamCache(`fetch_code:${resolvedCode}`);
     }

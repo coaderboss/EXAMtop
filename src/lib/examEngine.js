@@ -79,6 +79,78 @@ export function dedupePendingSubmissions(list) {
 }
 
 /**
+ * Safely reads deduplicated offline pending submissions without throwing on corrupted storage.
+ */
+export function readPendingSubmissionsSafe() {
+  if (typeof window === "undefined") return [];
+  try {
+    const raw = window.localStorage.getItem(PENDING_SUBS_KEY);
+    if (!raw) return [];
+    const parsed = JSON.parse(raw);
+    return dedupePendingSubmissions(parsed);
+  } catch {
+    return [];
+  }
+}
+
+/**
+ * Safely writes pending submissions to localStorage, evicting stale exam drafts once on QuotaExceededError.
+ */
+export function writePendingSubmissionsSafe(list) {
+  if (typeof window === "undefined") return false;
+  const clean = dedupePendingSubmissions(list);
+  try {
+    if (clean.length === 0) {
+      window.localStorage.removeItem(PENDING_SUBS_KEY);
+    } else {
+      window.localStorage.setItem(PENDING_SUBS_KEY, JSON.stringify(clean));
+    }
+    return true;
+  } catch {
+    try {
+      const toEvict = [];
+      for (let i = 0; i < window.localStorage.length; i++) {
+        const k = window.localStorage.key(i);
+        if (k && k.startsWith(DRAFT_PREFIX)) toEvict.push(k);
+      }
+      for (let i = 0; i < toEvict.length; i++) {
+        window.localStorage.removeItem(toEvict[i]);
+      }
+      window.localStorage.setItem(PENDING_SUBS_KEY, JSON.stringify(clean));
+      return true;
+    } catch {
+      return false;
+    }
+  }
+}
+
+/**
+ * Atomically upserts one pending submission entry into offline recovery storage.
+ */
+export function upsertPendingSubmissionSafe(testId, payload) {
+  if (!testId || !payload) return false;
+  const existing = readPendingSubmissionsSafe();
+  existing.push({
+    testId: String(testId),
+    payload,
+    savedAt: Date.now(),
+  });
+  return writePendingSubmissionsSafe(existing);
+}
+
+/**
+ * Removes a test's pending offline entry once the server confirms evaluation success.
+ */
+export function removePendingSubmissionByTestId(testId) {
+  if (!testId || typeof window === "undefined") return false;
+  const tid = String(testId);
+  const existing = readPendingSubmissionsSafe();
+  const next = existing.filter((item) => String(item?.testId || "") !== tid);
+  if (next.length === existing.length) return true;
+  return writePendingSubmissionsSafe(next);
+}
+
+/**
  * Extracts an ultra-compact O(Q) Shuffle Recipe from a shuffled test (~2-4 KB vs 2+ MB full questions).
  */
 export function buildShufflePlan(shuffledQuestions) {

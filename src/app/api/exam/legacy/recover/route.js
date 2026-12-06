@@ -1,6 +1,9 @@
 import { NextResponse } from "next/server";
 import { adminDb, adminAuth } from "../../../../../lib/firebaseAdmin";
-import { coalesceCachedFetch } from "../../../../../lib/serverExamCache";
+import {
+  coalesceCachedFetch,
+  hasLegacyTestsNode,
+} from "../../../../../lib/serverExamCache";
 
 export const dynamic = "force-dynamic";
 
@@ -61,9 +64,10 @@ async function handleRecovery(rawTestId, rawLegacyKey, req) {
 
   let testData = null;
   let resolvedKey = legacyKey || testId;
+  const hasLegacy = await hasLegacyTestsNode(adminDb);
 
   // 1. Direct path lookup using legacyKey
-  if (legacyKey) {
+  if (hasLegacy && legacyKey) {
     const snap = await adminDb.ref(`tests/${legacyKey}`).once("value");
     if (snap.exists()) {
       testData = snap.val();
@@ -72,7 +76,7 @@ async function handleRecovery(rawTestId, rawLegacyKey, req) {
   }
 
   // 2. Direct path lookup using testId
-  if (!testData && testId) {
+  if (hasLegacy && !testData && testId) {
     const snap = await adminDb.ref(`tests/${testId}`).once("value");
     if (snap.exists()) {
       testData = snap.val();
@@ -81,7 +85,7 @@ async function handleRecovery(rawTestId, rawLegacyKey, req) {
   }
 
   // 3. Query lookup fallback (by id string or number)
-  if (!testData && testId) {
+  if (hasLegacy && !testData && testId) {
     let snapById = await adminDb
       .ref("tests")
       .orderByChild("id")
@@ -102,7 +106,7 @@ async function handleRecovery(rawTestId, rawLegacyKey, req) {
   }
 
   // 4. Fallback by code if still not found
-  if (!testData && testId) {
+  if (hasLegacy && !testData && testId) {
     const snapByCode = await adminDb
       .ref("tests")
       .orderByChild("code")

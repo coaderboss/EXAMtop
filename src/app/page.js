@@ -243,12 +243,14 @@ export default function HomePage() {
   useEffect(() => {
     setIsMounted(true);
     if (currentUser && userRole) {
-      if (currentUser.profileLocked === false) {
-        router.push("/onboarding");
+      if (currentUser.profileLocked === false && userRole !== "admin") {
+        router.replace("/onboarding");
+      } else if (userRole === "admin") {
+        router.replace("/admin");
       } else if (userRole === "student" || userRole === "guest") {
-        router.push("/student-dashboard");
-      } else if (userRole === "examiner" || userRole === "admin") {
-        router.push("/dashboard");
+        router.replace("/student-dashboard");
+      } else if (userRole === "examiner") {
+        router.replace("/dashboard");
       }
     }
   }, [currentUser, userRole, router]);

@@ -12,6 +12,13 @@ export const dynamic = "force-dynamic";
 
 export async function POST(req) {
   try {
+    if (!adminDb) {
+      return NextResponse.json(
+        { success: false, message: "Database service unavailable." },
+        { status: 500 },
+      );
+    }
+
     // 🛡️ SEC-01 FIX: Unconditional caller authentication (supports Google, Email & Anonymous guest JWTs)
     const authResult = await verifyCaller(req);
     if (!authResult.authorized) {
@@ -27,7 +34,15 @@ export async function POST(req) {
     }
     const callerUid = authResult.callerUid;
 
-    const body = await req.json();
+    let body;
+    try {
+      body = await req.json();
+    } catch {
+      return NextResponse.json(
+        { success: false, message: "Bad Request: Malformed submission JSON." },
+        { status: 400 },
+      );
+    }
     const {
       testId,
       student,
@@ -35,6 +50,7 @@ export async function POST(req) {
       timeTaken,
       timeSpentPerQuestion,
       cheatLogs,
+      isOfflineSync,
     } = body || {};
 
     if (!testId || typeof testId !== "string" || /[.#$[\]/]/.test(testId)) {
@@ -260,6 +276,43 @@ export async function POST(req) {
       );
     }
 
+    // 1.6. Server-side Free-Tier Capacity Guard (non-legacy tests)
+    if (!isLegacy && activeTestMeta?.creatorUid && activeTestMeta.creatorUid !== callerUid) {
+      const isFreeTokenTest =
+        activeTestMeta.tokenType === "free" || !activeTestMeta.tokenType;
+      if (isFreeTokenTest && Number(activeTestMeta.submissionCount || 0) >= 10) {
+        let creatorUnlimited = false;
+        try {
+          creatorUnlimited = await coalesceCachedFetch(
+            `creator_plan:${activeTestMeta.creatorUid}`,
+            30_000,
+            async () => {
+              const cSnap = await adminDb
+                .ref(`users/${activeTestMeta.creatorUid}`)
+                .once("value");
+              if (!cSnap.exists()) return false;
+              const cVal = cSnap.val() || {};
+              return Boolean(
+                cVal.is_unlimited === true || cVal.plan === "unlimited",
+              );
+            },
+          );
+        } catch {
+          creatorUnlimited = false;
+        }
+        if (!creatorUnlimited) {
+          return NextResponse.json(
+            {
+              success: false,
+              message:
+                "This free-tier assessment has reached its 10-candidate submission limit.",
+            },
+            { status: 403 },
+          );
+        }
+      }
+    }
+
     // 2. THE MASTER EVALUATION ENGINE (Hardened O(Q) via examEngine.js)
     const { score, correct, wrong, skipped, details } = gradeTestSubmission({
       questions: testQuestions,
@@ -332,6 +385,7 @@ export async function POST(req) {
       serverElapsedSeconds,
       timeSpentPerQuestion: boundedQTime,
       isTimeExceeded: isTimeExceeded,
+      isOfflineSync: Boolean(isOfflineSync),
       isPublished: false,
     };
 
@@ -375,6 +429,32 @@ export async function POST(req) {
         }),
       );
     } else {
+      const useRollLock = Boolean(rollKey && rollKey !== "noroll");
+      const rollLockRef = useRollLock
+        ? adminDb.ref(`test_submissions/${testId}/roll_index/${rollKey}`)
+        : null;
+      let rollClaimedHere = false;
+
+      if (rollLockRef) {
+        const rollTx = await rollLockRef.transaction((currentOwner) => {
+          if (currentOwner === null || currentOwner === safeUserKey) {
+            return safeUserKey;
+          }
+          return; // Abort: another UID already submitted this roll number
+        });
+        if (!rollTx.committed) {
+          return NextResponse.json(
+            {
+              success: false,
+              message:
+                "Duplicate Submission Blocked: This Roll Number has already submitted.",
+            },
+            { status: 403 },
+          );
+        }
+        rollClaimedHere = true;
+      }
+
       const lockRef = adminDb.ref(
         `test_submissions/${testId}/submissions/${safeUserKey}`,
       );
@@ -388,6 +468,11 @@ export async function POST(req) {
       });
 
       if (!committed) {
+        if (rollClaimedHere && rollLockRef) {
+          await rollLockRef
+            .transaction((cur) => (cur === safeUserKey ? null : cur))
+            .catch(() => {});
+        }
         return NextResponse.json(
           {
             success: false,
@@ -398,7 +483,7 @@ export async function POST(req) {
         );
       }
 
-      // 🚀 10K+ ATOMIC MULTI-PATH COMMIT (1 RTDB Round-Trip: Receipt + Roll Index + Lock-Free Increment + Session Cleanup)
+      // 🚀 10K+ ATOMIC MULTI-PATH COMMIT (1 RTDB Round-Trip: Receipt + Score Index + Increment + Session Cleanup)
       const atomicUpdates = {
         [`user_submissions/${safeUserKey}/${testId}`]: sanitizePayload({
           testId: testId,
@@ -432,11 +517,6 @@ export async function POST(req) {
         [`tests_metadata/${testId}/submissionCount`]: ServerValue.increment(1),
         [`exam_sessions/${testId}/${callerUid}`]: null,
       };
-
-      if (rollKey && rollKey !== "noroll") {
-        atomicUpdates[`test_submissions/${testId}/roll_index/${rollKey}`] =
-          safeUserKey;
-      }
 
       await adminDb.ref().update(atomicUpdates);
       invalidateServerExamCache(`leaderboard_bundle:${testId}`);

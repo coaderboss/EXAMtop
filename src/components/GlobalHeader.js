@@ -57,13 +57,10 @@ export default function GlobalHeader() {
     setIsSettingsOpen(false); 
   };
 
-  //  THE FIX: Login Redirect Logic
+  //  THE FIX: Login Redirect Logic (AuthContext routes using verified RTDB finalRole)
   const handleLogin = async (role) => {
       try {
           await loginWithGoogle(role);
-          // Login hone ke baad direct dashboard pe phenko
-          if (role === 'examiner' || role === 'admin') router.push('/dashboard');
-          else router.push('/student-dashboard');
       } catch (error) {
           console.error("Login Failed", error);
       }

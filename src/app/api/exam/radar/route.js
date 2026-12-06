@@ -1,6 +1,7 @@
 import { NextResponse } from "next/server";
 import { adminDb } from "../../../../lib/firebaseAdmin";
 import { verifyCaller } from "../../../../lib/authGuard";
+import { hasLegacyTestsNode } from "../../../../lib/serverExamCache";
 
 export const dynamic = "force-dynamic";
 
@@ -45,34 +46,39 @@ export async function POST(req) {
       return [];
     });
 
-    // 3. Fallback to legacy tests node for tests not yet in tests_metadata
-    const legacyPromises = followedList.map(async (creatorUid) => {
-      try {
-        const snap = await adminDb
-          .ref("tests")
-          .orderByChild("creatorUid")
-          .equalTo(creatorUid)
-          .once("value");
-        if (snap.exists()) {
-          const val = snap.val();
-          if (Array.isArray(val)) {
-            return val.filter(Boolean);
-          }
-          return Object.entries(val).map(([key, item]) => ({
-            id: item?.id || item?.code || key,
-            ...item,
-          }));
-        }
-      } catch (err) {
-        console.warn(`Error querying legacy tests for ${creatorUid}:`, err);
-      }
-      return [];
-    });
-
-    const [metaResults, legacyResults] = await Promise.all([
+    // 3. Check shared coalesced O(1) legacy probe before querying retired `tests/`
+    const [metaResults, hasLegacy] = await Promise.all([
       Promise.all(metadataPromises),
-      Promise.all(legacyPromises),
+      hasLegacyTestsNode(adminDb),
     ]);
+
+    let legacyResults = [];
+    if (hasLegacy) {
+      legacyResults = await Promise.all(
+        followedList.map(async (creatorUid) => {
+          try {
+            const snap = await adminDb
+              .ref("tests")
+              .orderByChild("creatorUid")
+              .equalTo(creatorUid)
+              .once("value");
+            if (snap.exists()) {
+              const val = snap.val();
+              if (Array.isArray(val)) {
+                return val.filter(Boolean);
+              }
+              return Object.entries(val).map(([key, item]) => ({
+                id: item?.id || item?.code || key,
+                ...item,
+              }));
+            }
+          } catch (err) {
+            console.warn(`Error querying legacy tests for ${creatorUid}:`, err);
+          }
+          return [];
+        }),
+      );
+    }
 
     const allMetaTests = metaResults.flat().filter(Boolean);
     const allLegacyTests = legacyResults.flat().filter(Boolean);

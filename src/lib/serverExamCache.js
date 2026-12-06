@@ -73,6 +73,24 @@ export async function coalesceCachedFetch(key, ttlMs, loaderFn) {
   return promise;
 }
 
+export const LEGACY_TESTS_PROBE_KEY = "legacy_tests_nonempty";
+const LEGACY_PROBE_TTL_MS = 60_000;
+
+/**
+ * Coalesced O(1) limitToFirst(1) probe checking whether the retired legacy `tests/`
+ * tree contains any remaining entries so radar and admin catalog can skip full scans.
+ */
+export async function hasLegacyTestsNode(adminDb, { bypassCache = false } = {}) {
+  if (!adminDb) return false;
+  if (bypassCache) {
+    invalidateServerExamCache(LEGACY_TESTS_PROBE_KEY);
+  }
+  return coalesceCachedFetch(LEGACY_TESTS_PROBE_KEY, LEGACY_PROBE_TTL_MS, async () => {
+    const snap = await adminDb.ref("tests").limitToFirst(1).once("value");
+    return snap.exists();
+  });
+}
+
 /**
  * Invalidates cache entries matching a testId/code when questions or submissions metadata change.
  */

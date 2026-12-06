@@ -4,6 +4,7 @@ import { verifyCaller } from "../../../../lib/authGuard";
 import {
   coalesceCachedFetch,
   getClientIp,
+  hasLegacyTestsNode,
   isInvalidCodeRateLimited,
   recordInvalidCodeAttempt,
 } from "../../../../lib/serverExamCache";
@@ -29,6 +30,12 @@ function sanitizeQuestionForCandidate(q) {
  */
 export async function POST(req) {
   try {
+    if (!adminDb) {
+      return NextResponse.json(
+        { success: false, message: "Database service unavailable." },
+        { status: 500 },
+      );
+    }
     const authResult = await verifyCaller(req);
     if (!authResult.authorized) {
       return NextResponse.json(
@@ -73,6 +80,12 @@ export async function POST(req) {
 
 export async function GET(req) {
   try {
+    if (!adminDb) {
+      return NextResponse.json(
+        { success: false, message: "Database service unavailable." },
+        { status: 500 },
+      );
+    }
     const clientIp = getClientIp(req);
     if (isInvalidCodeRateLimited(clientIp, 30)) {
       return NextResponse.json(
@@ -120,8 +133,8 @@ export async function GET(req) {
             id: entry[1]?.id || entry[0],
             dbKey: entry[0],
           };
-        } else {
-          // 2. Fallback: Check Legacy with Case-Insensitive & Type-Safe Logic
+        } else if (await hasLegacyTestsNode(adminDb)) {
+          // 2. Fallback: Check Legacy with Case-Insensitive & Type-Safe Logic (only if tests/ is non-empty)
           let oldSnap = await adminDb
             .ref("tests")
             .orderByChild("code")
@@ -181,7 +194,7 @@ export async function GET(req) {
 
         if (!testMeta) return null;
 
-        // 3. Fetch Questions Safely
+        // 3. Fetch Questions Safely & normalize RTDB sparse objects to clean Arrays
         let rawQuestions = [];
         if (!isLegacy) {
           const qSnap = await adminDb
@@ -192,10 +205,49 @@ export async function GET(req) {
           rawQuestions = testMeta.questions || [];
         }
 
-        // 4. Server-Side Stripping (Defense-in-Depth: strips answer keys & solutions)
-        const secureQuestions = rawQuestions.map(sanitizeQuestionForCandidate);
+        const qArray = Array.isArray(rawQuestions)
+          ? rawQuestions.filter(Boolean)
+          : rawQuestions && typeof rawQuestions === "object"
+            ? Object.values(rawQuestions).filter(Boolean)
+            : [];
 
-        const safeObj = { ...testMeta, questions: secureQuestions };
+        // 4. Server-Side Stripping (Defense-in-Depth: strips answer keys & solutions)
+        const secureQuestions = qArray.map((q) => {
+          const safeQ = sanitizeQuestionForCandidate(q);
+          if (safeQ && safeQ.options && !Array.isArray(safeQ.options) && typeof safeQ.options === "object") {
+            return { ...safeQ, options: Object.values(safeQ.options) };
+          }
+          return safeQ;
+        });
+
+        // 5. Coalesced creator unlimited plan lookup (prevents 10K+ client reads on /users/$creatorUid)
+        let creatorIsUnlimited = false;
+        if (testMeta.creatorUid) {
+          try {
+            creatorIsUnlimited = await coalesceCachedFetch(
+              `creator_plan:${testMeta.creatorUid}`,
+              30_000,
+              async () => {
+                const cSnap = await adminDb
+                  .ref(`users/${testMeta.creatorUid}`)
+                  .once("value");
+                if (!cSnap.exists()) return false;
+                const cVal = cSnap.val() || {};
+                return Boolean(
+                  cVal.is_unlimited === true || cVal.plan === "unlimited",
+                );
+              },
+            );
+          } catch {
+            creatorIsUnlimited = false;
+          }
+        }
+
+        const safeObj = {
+          ...testMeta,
+          questions: secureQuestions,
+          creatorIsUnlimited,
+        };
         delete safeObj.submissions;
         return safeObj;
       },

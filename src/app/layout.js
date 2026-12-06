@@ -201,12 +201,10 @@ function Header() {
     setIsSettingsOpen(false);
   };
 
-  //  LOGIN REDIRECT FIX
+  //  LOGIN REDIRECT FIX (AuthContext routes based on actual RTDB finalRole)
   const handleLogin = async (role) => {
     try {
       await loginWithGoogle(role);
-      if (role === 'examiner' || role === 'admin') router.push('/dashboard');
-      else router.push("/student-dashboard");
     } catch (error) {
       console.error("Login Failed", error);
     }

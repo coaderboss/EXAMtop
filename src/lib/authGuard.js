@@ -38,17 +38,22 @@ export async function verifyCaller(req) {
   }
 
   try {
-    const decodedToken = await adminAuth.verifyIdToken(token);
+    const decodedToken = await adminAuth.verifyIdToken(token, true);
     return {
       authorized: true,
       callerUid: decodedToken.uid,
       email: decodedToken.email || null,
     };
   } catch (err) {
+    const isRevoked =
+      err?.code === "auth/id-token-revoked" ||
+      err?.code === "auth/user-disabled";
     return {
       authorized: false,
-      status: 401,
-      message: "Unauthorized: Invalid or expired token.",
+      status: isRevoked ? 403 : 401,
+      message: isRevoked
+        ? "Account access has been suspended or revoked."
+        : "Unauthorized: Invalid or expired token.",
     };
   }
 }
@@ -193,4 +198,90 @@ export async function verifyTestOwnerOrAdmin(req, testId, legacyKey) {
   }
 
   return { authorized: true, callerUid, isAdmin: false };
+}
+
+/**
+ * Validates that the caller has a valid, non-revoked Firebase ID token
+ * AND holds an active (unblocked) admin role in RTDB `users/${uid}`.
+ */
+export async function verifyAdminCaller(req) {
+  const authCheck = await verifyCaller(req);
+  if (!authCheck.authorized) return authCheck;
+
+  if (!adminDb) {
+    return {
+      authorized: false,
+      status: 500,
+      message: "Database service unavailable.",
+    };
+  }
+
+  const { callerUid } = authCheck;
+  if (!isValidFirebaseKey(callerUid)) {
+    return {
+      authorized: false,
+      status: 400,
+      message: "Invalid caller identity.",
+    };
+  }
+
+  const userSnap = await adminDb.ref(`users/${callerUid}`).once("value");
+  if (!userSnap.exists()) {
+    return {
+      authorized: false,
+      status: 403,
+      message: "Forbidden: Admin profile not found.",
+    };
+  }
+
+  const userData = userSnap.val() || {};
+  if (userData.isBlocked === true) {
+    return {
+      authorized: false,
+      status: 403,
+      message: "Forbidden: Admin account is suspended.",
+    };
+  }
+
+  if (userData.role !== "admin") {
+    return {
+      authorized: false,
+      status: 403,
+      message: "Forbidden: Root Administrator privileges required.",
+    };
+  }
+
+  return {
+    authorized: true,
+    callerUid,
+    email: authCheck.email || userData.email || null,
+    adminName: userData.name || "Admin",
+  };
+}
+
+/**
+ * Appends an immutable audit trail entry under `admin_audit_logs`.
+ * Failures are logged without failing the primary operation.
+ */
+export async function writeAdminAuditLog({
+  adminUid,
+  adminEmail = null,
+  action,
+  targetId = "",
+  summary = "",
+}) {
+  if (!adminDb || !action) return;
+  try {
+    await adminDb.ref("admin_audit_logs").push({
+      adminUid: String(adminUid || ""),
+      adminEmail: adminEmail ? String(adminEmail) : null,
+      action: String(action),
+      targetId: String(targetId || ""),
+      summary: String(summary || "").slice(0, 500),
+      createdAt: new Date().toISOString(),
+      timestamp: Date.now(),
+    });
+  } catch (err) {
+    console.warn("writeAdminAuditLog warning:", err?.message || err);
+  }
 }

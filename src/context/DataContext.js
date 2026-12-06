@@ -32,9 +32,42 @@ import {
 const DataContext = createContext();
 
 const examinerInflightFetches = new Map();
+const LEGACY_EMPTY_MARKER_KEY = "examitop_legacy_empty_v1";
+const LEGACY_EMPTY_TTL_MS = 10 * 60 * 1000;
 
 const testFingerprint = (t) =>
-  `${t?.id ?? ""}|${t?.title ?? ""}|${t?.submissionCount ?? 0}|${Boolean(t?.released)}|${t?.isActive !== false}|${t?.totalMarks ?? ""}|${t?.questionCount ?? 0}|${t?.resultVis ?? ""}|${t?.radarVisible ? 1 : 0}|${t?.expiryDate ?? ""}|${t?.passingMode ?? ""}|${t?.passingValue ?? ""}|${t?.ranksPublished ? 1 : 0}|${t?.scoreVis ?? ""}|${t?.negMarking ?? 0}|${t?.openDate ?? ""}|${t?.closeDate ?? ""}`;
+  `${t?.id ?? ""}|${t?.title ?? ""}|${t?.submissionCount ?? 0}|${Boolean(t?.released)}|${t?.isActive !== false}|${t?.totalMarks ?? ""}|${t?.questionCount ?? 0}|${t?.resultVis ?? ""}|${t?.radarVisible ? 1 : 0}|${t?.expiryDate ?? ""}|${t?.passingMode ?? ""}|${t?.passingValue ?? ""}|${t?.ranksPublished ? 1 : 0}|${t?.scoreVis ?? ""}|${t?.negMarking ?? 0}|${t?.openDate ?? ""}|${t?.closeDate ?? ""}|${t?.isPhase3 ? 1 : 0}|${t?.isDeletedByExaminer ? 1 : 0}`;
+
+const isLegacyKnownEmpty = (uid) => {
+  if (!uid || typeof window === "undefined") return false;
+  try {
+    const raw = window.sessionStorage.getItem(LEGACY_EMPTY_MARKER_KEY);
+    if (!raw) return false;
+    const parsed = JSON.parse(raw);
+    return (
+      parsed?.uid === uid &&
+      Date.now() - Number(parsed?.ts || 0) < LEGACY_EMPTY_TTL_MS
+    );
+  } catch {
+    return false;
+  }
+};
+
+const markLegacyEmptyState = (uid, isEmpty) => {
+  if (!uid || typeof window === "undefined") return;
+  try {
+    if (isEmpty) {
+      window.sessionStorage.setItem(
+        LEGACY_EMPTY_MARKER_KEY,
+        JSON.stringify({ uid, ts: Date.now() }),
+      );
+    } else {
+      window.sessionStorage.removeItem(LEGACY_EMPTY_MARKER_KEY);
+    }
+  } catch {
+    // Ignore sessionStorage restrictions
+  }
+};
 
 function normalizeLegacyTests(list) {
   return list.map((t) => {
@@ -95,6 +128,20 @@ export const DataProvider = ({ children }) => {
             orderByChild("creatorUid"),
             equalTo(uid),
           );
+
+          if (isLegacyKnownEmpty(uid)) {
+            const metaSnap = await get(qMeta);
+            const newTests = metaSnap.exists()
+              ? Object.values(metaSnap.val()).filter(Boolean)
+              : [];
+            legacyTestsRef.current = [];
+            const merged = mergeExaminerTests(newTests, []);
+            if (activeUidRef.current === uid) {
+              applyMergedTests(uid, merged);
+            }
+            return merged;
+          }
+
           const qOld = query(
             ref(database, "tests"),
             orderByChild("creatorUid"),
@@ -112,10 +159,13 @@ export const DataProvider = ({ children }) => {
               : [];
 
           let oldTests = [];
-          if (oldRes.status === "fulfilled" && oldRes.value.exists()) {
-            oldTests = normalizeLegacyTests(
-              Object.values(oldRes.value.val()).filter(Boolean),
-            );
+          if (oldRes.status === "fulfilled") {
+            if (oldRes.value.exists()) {
+              oldTests = normalizeLegacyTests(
+                Object.values(oldRes.value.val()).filter(Boolean),
+              );
+            }
+            markLegacyEmptyState(uid, oldTests.length === 0);
           } else if (oldRes.status === "rejected") {
             console.warn("Legacy tests query bypassed:", oldRes.reason);
           }

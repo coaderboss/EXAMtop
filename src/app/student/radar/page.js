@@ -4,6 +4,7 @@ import { useState, useEffect, useCallback, useRef } from "react";
 import { useAuth } from "../../../context/AuthContext";
 import { useRouter } from "next/navigation";
 import { database, auth } from "../../../lib/firebase";
+import { authFetchJson } from "../../../lib/authFetch";
 import {
   ref,
   get,
@@ -11,7 +12,6 @@ import {
   query,
   orderByChild,
   equalTo,
-  runTransaction,
 } from "firebase/database";
 import {
   beginSync,
@@ -63,7 +63,12 @@ export default function EducatorRadar() {
       beginSync("student_radar");
       try {
         const studentSnap = await get(ref(database, `users/${uid}/followed`));
-        const followedList = studentSnap.val() || [];
+        const rawFollowed = studentSnap.val();
+        const followedList = Array.isArray(rawFollowed)
+          ? rawFollowed.filter(Boolean)
+          : rawFollowed && typeof rawFollowed === "object"
+            ? Object.keys(rawFollowed).filter((k) => Boolean(rawFollowed[k]))
+            : [];
         setFollowedEducators(followedList);
 
         if (followedList.length === 0) {
@@ -266,27 +271,36 @@ export default function EducatorRadar() {
     }
 
     try {
-      const newList = [...followedEducators, searchResult.uid];
-      await set(ref(database, `users/${currentUser.uid}/followed`), newList);
+      const { res, data } = await authFetchJson("/api/exam/radar/follow", {
+        educatorUid: searchResult.uid,
+        action: "follow",
+      });
 
-      await runTransaction(
-        ref(database, `users/${searchResult.uid}/followerCount`),
-        (currentCount) => (currentCount || 0) + 1,
-      );
+      if (!res.ok || !data?.success) {
+        throw new Error(
+          data?.message || "Failed to connect with educator. Please try again.",
+        );
+      }
+
+      if (Array.isArray(data.followed)) {
+        setFollowedEducators(data.followed);
+      }
 
       setSearchResult(null);
       setSearchId("");
       setSysAlert({
-        title: "Connected!",
-        msg: `You are now connected with ${searchResult.name}. Any live exams broadcast by this educator will stream to your Radar.`,
-        type: "success",
+        title: data.alreadyFollowed ? "Already Connected" : "Connected!",
+        msg: data.alreadyFollowed
+          ? `You are already following ${searchResult.name}.`
+          : `You are now connected with ${searchResult.name}. Any live exams broadcast by this educator will stream to your Radar.`,
+        type: data.alreadyFollowed ? "info" : "success",
       });
       fetchRadarData();
     } catch (error) {
       console.error("Follow Error:", error);
       setSysAlert({
         title: "Connection Failed",
-        msg: "Failed to connect with educator. Please try again.",
+        msg: error?.message || "Failed to connect with educator. Please try again.",
         type: "error",
       });
     }

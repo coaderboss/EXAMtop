@@ -28,11 +28,13 @@ import SmilesViewer from "../../components/SmilesViewer";
 import { sanitizeSvg } from "../../lib/sanitizeSvg";
 import { analyzePaperMarks } from "../../lib/studioAlgorithms";
 import {
-  PENDING_SUBS_KEY,
   isAnswerFilled,
   formatExamTime,
   stripSensitiveTestData,
-  dedupePendingSubmissions,
+  readPendingSubmissionsSafe,
+  writePendingSubmissionsSafe,
+  upsertPendingSubmissionSafe,
+  removePendingSubmissionByTestId,
   buildShufflePlan,
   restoreQuestionsFromDraft,
   computeExamStats,
@@ -77,11 +79,46 @@ import { signInAnonymously } from "firebase/auth";
 const useIsomorphicLayoutEffect =
   typeof window !== "undefined" ? useLayoutEffect : useEffect;
 
-// Thundering-Herd Resilient Evaluation POST with Bounded Jittered Backoff (429/502/503/504)
-async function postEvaluateWithBackoff(url, payload, token, maxRetries = 2) {
+async function resolveTokenBounded(user, forceRefresh = false, timeoutMs = 5000) {
+  if (!user) return "";
+  let timerId = null;
+  try {
+    return await Promise.race([
+      user.getIdToken(forceRefresh),
+      new Promise((_, reject) => {
+        timerId = setTimeout(
+          () => reject(new Error("Auth token timeout")),
+          timeoutMs,
+        );
+      }),
+    ]);
+  } finally {
+    clearTimeout(timerId);
+  }
+}
+
+// Thundering-Herd Resilient Evaluation POST with AbortController Timeout & Jittered Backoff (429/502/503/504)
+async function postEvaluateWithBackoff(
+  url,
+  payload,
+  token,
+  maxRetries = 2,
+  timeoutMs = 18000,
+) {
   let attempt = 0;
   let lastError = null;
+  const bodyStr = JSON.stringify(payload);
+
   while (attempt <= maxRetries) {
+    const controller = new AbortController();
+    const timerId = setTimeout(() => {
+      try {
+        controller.abort();
+      } catch {
+        /* ignore */
+      }
+    }, timeoutMs);
+
     try {
       const response = await fetch(url, {
         method: "POST",
@@ -89,7 +126,8 @@ async function postEvaluateWithBackoff(url, payload, token, maxRetries = 2) {
           "Content-Type": "application/json",
           ...(token ? { Authorization: `Bearer ${token}` } : {}),
         },
-        body: JSON.stringify(payload),
+        body: bodyStr,
+        signal: controller.signal,
       });
       if (
         (response.status === 429 ||
@@ -106,15 +144,142 @@ async function postEvaluateWithBackoff(url, payload, token, maxRetries = 2) {
       }
       return response;
     } catch (err) {
-      lastError = err;
-      if (attempt >= maxRetries) throw err;
+      lastError =
+        err?.name === "AbortError"
+          ? new Error("Submission request timed out.")
+          : err;
+      if (attempt >= maxRetries) throw lastError;
       const delayMs =
         Math.pow(2, attempt) * 700 + Math.floor(Math.random() * 600);
       await new Promise((resolve) => setTimeout(resolve, delayMs));
       attempt += 1;
+    } finally {
+      clearTimeout(timerId);
     }
   }
   throw lastError || new Error("Network failure during evaluation.");
+}
+
+function applySmartShuffle(test) {
+  const shouldShuffleQs = test.shuffleQs === true || test.randomOrder === true;
+  if (test.shuffleOpts === false && !shouldShuffleQs) return test;
+
+  const clonedTest = JSON.parse(JSON.stringify(test));
+
+  if (!Array.isArray(clonedTest.questions)) {
+    clonedTest.questions =
+      clonedTest.questions && typeof clonedTest.questions === "object"
+        ? Object.values(clonedTest.questions).filter(Boolean)
+        : [];
+  }
+
+  clonedTest.questions = clonedTest.questions.map((q, idx) => {
+    q.originalQIdx = idx;
+    return q;
+  });
+
+  if (test.shuffleOpts !== false) {
+    clonedTest.questions = clonedTest.questions.map((q) => {
+      const optArr = Array.isArray(q.options)
+        ? q.options
+        : q.options && typeof q.options === "object"
+          ? Object.values(q.options)
+          : null;
+      if ((q.type === "mcq" || q.type === "msq") && optArr && optArr.length > 0) {
+        q.options = optArr;
+        const hasFixedOption = optArr.some((opt) => {
+          const lowerOpt = String(opt ?? "")
+            .toLowerCase()
+            .replace(/<[^>]*>?/gm, "")
+            .trim();
+          return (
+            lowerOpt.includes("all of") ||
+            lowerOpt.includes("none of") ||
+            lowerOpt.includes("both ") ||
+            lowerOpt.includes("only ")
+          );
+        });
+
+        if (hasFixedOption) return q;
+
+        const standardOpts = optArr.map((opt, idx) => ({
+          text: opt,
+          originalIdx: idx,
+        }));
+
+        for (let i = standardOpts.length - 1; i > 0; i--) {
+          const j = Math.floor(Math.random() * (i + 1));
+          [standardOpts[i], standardOpts[j]] = [
+            standardOpts[j],
+            standardOpts[i],
+          ];
+        }
+
+        q.options = standardOpts.map((o) => o.text);
+        q.optionMap = standardOpts.map((o) => o.originalIdx);
+
+        const newCorrectArray = [];
+        if (Array.isArray(q.correct)) {
+          q.correct.forEach((cIdx) => {
+            const newIdx = standardOpts.findIndex(
+              (o) => o.originalIdx === cIdx,
+            );
+            if (newIdx !== -1) newCorrectArray.push(newIdx);
+          });
+        }
+        q.correct = newCorrectArray;
+      }
+      return q;
+    });
+  }
+
+  if (shouldShuffleQs) {
+    const shuffleInPlace = (arr) => {
+      for (let i = arr.length - 1; i > 0; i--) {
+        const j = Math.floor(Math.random() * (i + 1));
+        [arr[i], arr[j]] = [arr[j], arr[i]];
+      }
+      return arr;
+    };
+
+    const sectionsArr = Array.isArray(clonedTest.sections)
+      ? clonedTest.sections
+      : clonedTest.sections && typeof clonedTest.sections === "object"
+        ? Object.values(clonedTest.sections).filter(Boolean)
+        : [];
+
+    if (sectionsArr.length > 0) {
+      const uniqueSections = Array.from(new Set(sectionsArr));
+      const usedIndices = new Set();
+      let finalShuffledQuestions = [];
+
+      uniqueSections.forEach((sec, secIdx) => {
+        const sectionQs = [];
+        clonedTest.questions.forEach((q, idx) => {
+          if (usedIndices.has(idx)) return;
+          const belongs = q.section === sec || (!q.section && secIdx === 0);
+          if (belongs) {
+            usedIndices.add(idx);
+            sectionQs.push(q);
+          }
+        });
+        shuffleInPlace(sectionQs);
+        finalShuffledQuestions = [...finalShuffledQuestions, ...sectionQs];
+      });
+
+      const leftoverQs = clonedTest.questions.filter((_, idx) => !usedIndices.has(idx));
+      if (leftoverQs.length > 0) {
+        shuffleInPlace(leftoverQs);
+        finalShuffledQuestions = [...finalShuffledQuestions, ...leftoverQs];
+      }
+
+      clonedTest.questions = finalShuffledQuestions;
+    } else {
+      shuffleInPlace(clonedTest.questions);
+    }
+  }
+
+  return clonedTest;
 }
 
 function StudentPortalContent() {
@@ -125,16 +290,6 @@ function StudentPortalContent() {
   const [isMounted, setIsMounted] = useState(false);
   const [isFetchingTest, setIsFetchingTest] = useState(false);
   const autoJoinTriggered = useRef(false); //   Prevent infinite loop
-
-  // Role-Verified Examiner Demo Detection (students cannot spoof ?demo=true)
-  const isPrivilegedRole = userRole === "examiner" || userRole === "admin";
-  const isExaminerDemo =
-    isPrivilegedRole &&
-    (userRole === "examiner" ||
-      userRole === "admin" ||
-      searchParams.get("demo") === "true" ||
-      (typeof window !== "undefined" &&
-        sessionStorage.getItem("examitop_demo_examiner") === "true"));
 
   // --- SCREEN STATES ---
   const [step, setStep] = useState("join");
@@ -151,6 +306,16 @@ function StudentPortalContent() {
   const [code, setCode] = useState("");
   const [activeTest, setActiveTest] = useState(null);
   const [isDirectJoin, setIsDirectJoin] = useState(false);
+
+  // Role-Verified Examiner Demo Detection (declared AFTER activeTest to avoid TDZ)
+  const isPrivilegedRole = userRole === "examiner" || userRole === "admin";
+  const isExaminerDemo = Boolean(
+    isPrivilegedRole &&
+      activeTest &&
+      (userRole === "admin" ||
+        activeTest.isLocal ||
+        (currentUser?.uid && activeTest.creatorUid === currentUser.uid)),
+  );
 
   // --- EXAM ENGINE STATES ---
   const [curQ, setCurQ] = useState(0);
@@ -194,6 +359,17 @@ function StudentPortalContent() {
   const autoSubmitTriggeredRef = useRef(false);
   const submissionInFlightRef = useRef(false);
   const skipDraftFlushRef = useRef(false);
+  const autoSubmitTimerRef = useRef(null);
+  const isComponentMountedRef = useRef(true);
+
+  useEffect(() => {
+    isComponentMountedRef.current = true;
+    return () => {
+      isComponentMountedRef.current = false;
+      clearTimeout(autoSubmitTimerRef.current);
+      clearTimeout(draftDebounceTimerRef.current);
+    };
+  }, []);
 
   // 🛡️ TRUE SERVER TIME (Google Atomic Clock Sync - Prevents Local Machine Clock Tampering)
   const getTrueNow = () => Date.now() + (serverOffsetRef.current || 0);
@@ -201,22 +377,6 @@ function StudentPortalContent() {
   const getRemainingSeconds = useCallback(() => {
     if (!endTimeRef.current) return 0;
     return Math.max(0, Math.floor((endTimeRef.current - getTrueNow()) / 1000));
-  }, []);
-
-  const handleAutoExpireSubmit = useCallback(() => {
-    if (autoSubmitTriggeredRef.current || submissionInFlightRef.current) return;
-    autoSubmitTriggeredRef.current = true;
-    isActionLockedRef.current = true;
-    setCheatWarning(null);
-    setZoomFigure(null);
-    setIsMobilePaletteOpen(false);
-    setIsRoughPadOpen(false);
-    setIsSubmitting(true);
-    // 8-second thundering-herd jitter spreads 10K+ simultaneous auto-submits smoothly
-    const randomDelay = Math.floor(Math.random() * 8000);
-    setTimeout(() => {
-      handleFinalSubmitRef.current?.({ isAuto: true });
-    }, randomDelay);
   }, []);
 
   const recordActiveQuestionTime = useCallback(() => {
@@ -230,6 +390,127 @@ function StudentPortalContent() {
       activeQEnteredAtRef.current = Date.now();
     }
   }, []);
+
+  const buildSubmissionPayload = useCallback(
+    (options = {}) => {
+      const sourceQuestions =
+        options?.questions || activeTest?.questions || [];
+      const sourceAnswers = options?.answers || answers || [];
+
+      const rawAnswers = sourceAnswers.map((ans, i) => {
+        const actualQ = sourceQuestions[i];
+        const origQIdx =
+          actualQ?.originalQIdx !== undefined ? actualQ.originalQIdx : i;
+
+        let origVal = ans?.val ?? null;
+        if (
+          origVal !== null &&
+          (actualQ?.type === "mcq" || actualQ?.type === "msq") &&
+          actualQ?.optionMap
+        ) {
+          if (Array.isArray(origVal)) {
+            origVal = origVal
+              .map((v) => actualQ.optionMap[v])
+              .filter((v) => v !== undefined);
+          } else {
+            origVal =
+              actualQ.optionMap[origVal] !== undefined
+                ? actualQ.optionMap[origVal]
+                : null;
+          }
+        }
+
+        if (typeof origVal === "string") {
+          const trimmed = origVal.trim();
+          if (
+            trimmed === "" ||
+            trimmed === "-" ||
+            trimmed === "." ||
+            trimmed === "-." ||
+            trimmed === "-0."
+          ) {
+            origVal = null;
+          }
+        }
+        return {
+          qIndex: origQIdx,
+          val: origVal,
+        };
+      });
+
+      const mappedQTime = {};
+      const sourceQTime = options?.qTime || qTimeRef.current || {};
+      Object.keys(sourceQTime).forEach((shuffledIdx) => {
+        const origQIdx =
+          sourceQuestions[shuffledIdx]?.originalQIdx !== undefined
+            ? sourceQuestions[shuffledIdx].originalQIdx
+            : shuffledIdx;
+        mappedQTime[origQIdx] = sourceQTime[shuffledIdx];
+      });
+
+      const totalSecondsGiven = activeTest?.duration
+        ? activeTest.duration * 60
+        : 0;
+      const exactRemaining = endTimeRef.current
+        ? Math.max(0, Math.floor((endTimeRef.current - getTrueNow()) / 1000))
+        : 0;
+      const secondsSpent =
+        totalSecondsGiven > 0 ? totalSecondsGiven - exactRemaining : 0;
+
+      return {
+        testId: activeTest?.id,
+        student: {
+          uid: currentUser?.uid || auth.currentUser?.uid || "anonymous",
+          name: name || "Student",
+          roll: roll || "",
+        },
+        answers: rawAnswers,
+        timeTaken: formatExamTime(secondsSpent),
+        timeSpentPerQuestion: mappedQTime,
+        cheatLogs: options?.cheatLogs || cheatLogsRef.current || [],
+      };
+    },
+    [activeTest, answers, currentUser?.uid, name, roll],
+  );
+
+  const handleAutoExpireSubmit = useCallback(
+    (overrideOptions = {}) => {
+      if (autoSubmitTriggeredRef.current || submissionInFlightRef.current) return;
+      autoSubmitTriggeredRef.current = true;
+      isActionLockedRef.current = true;
+      skipDraftFlushRef.current = true;
+      clearTimeout(draftDebounceTimerRef.current);
+
+      setCheatWarning(null);
+      setSysModal(null);
+      setZoomFigure(null);
+      setIsMobilePaletteOpen(false);
+      setIsRoughPadOpen(false);
+      setIsSubmitting(true);
+      recordActiveQuestionTime();
+
+      // Immediate pre-jitter backup into Offline Vault so closing tab during 0–6s burst never loses submission!
+      const prebuiltPayload = activeTest
+        ? buildSubmissionPayload({ ...overrideOptions, isAuto: true })
+        : null;
+      if (prebuiltPayload && activeTest?.id && !activeTest?.isLocal) {
+        upsertPendingSubmissionSafe(activeTest.id, prebuiltPayload);
+      }
+
+      // 6-second thundering-herd jitter spreads 10K+ simultaneous auto-submits smoothly
+      const randomDelay = Math.floor(Math.random() * 6000);
+      clearTimeout(autoSubmitTimerRef.current);
+      autoSubmitTimerRef.current = setTimeout(() => {
+        if (!isComponentMountedRef.current) return;
+        handleFinalSubmitRef.current?.({
+          ...overrideOptions,
+          isAuto: true,
+          prebuiltPayload,
+        });
+      }, randomDelay);
+    },
+    [activeTest, buildSubmissionPayload, recordActiveQuestionTime],
+  );
 
   const examStats = useMemo(
     () =>
@@ -359,6 +640,7 @@ function StudentPortalContent() {
         }
       } else if (urlCode) {
         const cleanCode = urlCode.trim().toUpperCase();
+        const isDemoParam = searchParams.get("demo") === "true";
         setCode(cleanCode);
         if (currentUser) {
           autoJoinTriggered.current = true;
@@ -371,7 +653,13 @@ function StudentPortalContent() {
           const immediateRoll =
             currentUser?.rollNo || currentUser?.examinerId || roll || "DEMO";
           window.history.replaceState({}, document.title, "/student");
-          handleJoinTestRef.current?.(cleanCode, immediateName, immediateRoll, true);
+          handleJoinTestRef.current?.(
+            cleanCode,
+            immediateName,
+            immediateRoll,
+            true,
+            isDemoParam,
+          );
         }
       }
     });
@@ -703,7 +991,10 @@ function StudentPortalContent() {
     };
   }, [step]);
 
-  // THE BULLETPROOF LIVE PRESENCE ENGINE
+  // THE BULLETPROOF LIVE PRESENCE ENGINE (stable across exam <-> review transitions)
+  const isInActiveExamSession =
+    (step === "exam" || step === "review") && Boolean(activeTest);
+
   useEffect(() => {
     if (!sessionUidRef.current) {
       sessionUidRef.current =
@@ -712,14 +1003,14 @@ function StudentPortalContent() {
         `guest_${Math.random().toString(36).substr(2, 9)}`;
     }
 
-    if ((step !== "exam" && step !== "review") || !activeTest) return;
+    if (!isInActiveExamSession || !activeTest?.id) return;
 
     const uid = sessionUidRef.current;
     const pRef = ref(database, `live_sessions/${activeTest.id}/${uid}`);
     presenceRefTarget.current = pRef;
 
     const establishPresence = () => {
-      if (!navigator.onLine) return;
+      if (typeof navigator !== "undefined" && !navigator.onLine) return;
 
       set(pRef, {
         name: name || "Student",
@@ -738,46 +1029,53 @@ function StudentPortalContent() {
 
     return () => {
       window.removeEventListener("online", establishPresence);
-      if (presenceRefTarget.current && navigator.onLine) {
-        remove(presenceRefTarget.current).catch(() =>
-          console.log("Cleanup silent fail"),
-        );
+      if (presenceRefTarget.current && (typeof navigator === "undefined" || navigator.onLine)) {
+        remove(presenceRefTarget.current).catch(() => {});
         onDisconnect(presenceRefTarget.current)
           .cancel()
-          .catch(() => console.log("onDisconnect cancel silent fail"));
+          .catch(() => {});
       }
     };
-  }, [step, activeTest, name, roll, currentUser?.uid]);
+  }, [isInActiveExamSession, activeTest?.id, name, roll, currentUser?.uid]);
 
-  // 3. AUTO-SYNC OFFLINE SUBMISSIONS (Mutex + Deduplicated Retry)
+  // 3. AUTO-SYNC OFFLINE SUBMISSIONS (Mutex + Safe Storage + Bounded Timeout Retry)
   useEffect(() => {
     const handleOnline = async () => {
       if (isSyncingOfflineRef.current) return;
-      const rawPending = JSON.parse(
-        localStorage.getItem(PENDING_SUBS_KEY) || "[]",
-      );
-      const pending = dedupePendingSubmissions(rawPending);
+      const pending = readPendingSubmissionsSafe();
       if (pending.length === 0) return;
 
       isSyncingOfflineRef.current = true;
       try {
-        if (!auth.currentUser) {
+        if (!auth.currentUser && !currentUser?.uid) {
           await signInAnonymously(auth).catch(() => {});
         }
         const remaining = [];
         for (const p of pending) {
           try {
-            const token = auth.currentUser
-              ? await auth.currentUser.getIdToken(true)
+            let token = auth.currentUser
+              ? await resolveTokenBounded(auth.currentUser, false, 5000).catch(() => "")
               : "";
-            const response = await fetch("/api/evaluate", {
-              method: "POST",
-              headers: {
-                "Content-Type": "application/json",
-                ...(token ? { Authorization: `Bearer ${token}` } : {}),
-              },
-              body: JSON.stringify(p.payload),
-            });
+            const offlinePayload = { ...p.payload, isOfflineSync: true };
+            let response = await postEvaluateWithBackoff(
+              "/api/evaluate",
+              offlinePayload,
+              token,
+              1,
+              15000,
+            );
+            if ((response.status === 401 || response.status === 403) && auth.currentUser) {
+              token = await resolveTokenBounded(auth.currentUser, true, 5000).catch(() => "");
+              if (token) {
+                response = await postEvaluateWithBackoff(
+                  "/api/evaluate",
+                  offlinePayload,
+                  token,
+                  0,
+                  15000,
+                );
+              }
+            }
 
             const responseText = await response.text();
             let result;
@@ -788,7 +1086,7 @@ function StudentPortalContent() {
             }
 
             if (!response.ok || !result.success) {
-              if (response.status !== 403) remaining.push(p);
+              if (response.status !== 403 && response.status !== 404) remaining.push(p);
             }
           } catch (e) {
             console.error("Offline Sync failed", e);
@@ -797,16 +1095,13 @@ function StudentPortalContent() {
         }
 
         if (remaining.length === 0) {
-          localStorage.removeItem(PENDING_SUBS_KEY);
+          writePendingSubmissionsSafe([]);
           setSysModal({
             type: "success",
             msg: "Connection restored. Pending offline submissions have been synchronized.",
           });
         } else {
-          localStorage.setItem(
-            PENDING_SUBS_KEY,
-            JSON.stringify(remaining),
-          );
+          writePendingSubmissionsSafe(remaining);
           setSysModal({
             type: "warning",
             msg: `Connection restored. ${remaining.length} offline submission(s) pending sync. Will retry shortly.`,
@@ -822,7 +1117,7 @@ function StudentPortalContent() {
     }
     window.addEventListener("online", handleOnline);
     return () => window.removeEventListener("online", handleOnline);
-  }, []);
+  }, [currentUser?.uid]);
 
   // 4. ENTERPRISE ANTI-CHEAT ENGINE
   useEffect(() => {
@@ -856,7 +1151,9 @@ function StudentPortalContent() {
           fatal: true,
           msg: "SECURITY ALERT: Exam Blocked! Rules violated 3 times. Auto-submitting paper.",
         });
-        setTimeout(() => {
+        clearTimeout(autoSubmitTimerRef.current);
+        autoSubmitTimerRef.current = setTimeout(() => {
+          if (!isComponentMountedRef.current) return;
           if (handleFinalSubmitRef.current) {
             handleFinalSubmitRef.current({ isAuto: true });
           }
@@ -1024,6 +1321,7 @@ function StudentPortalContent() {
     overrideName = null,
     overrideRoll = null,
     isAutoJoin = false,
+    isDemoLaunch = false,
   ) => {
     // Resolve Variables
     const finalCode =
@@ -1132,6 +1430,36 @@ function StudentPortalContent() {
         }
       }
 
+      // Hydrate split Phase-3 questions if fallback resolved tests_metadata without questions
+      if (t && !t.isLocal && (!t.questions || (Array.isArray(t.questions) && t.questions.length === 0))) {
+        try {
+          const splitQSnap = await get(ref(database, `test_questions/${t.id}`));
+          if (splitQSnap.exists() && splitQSnap.val()?.questions) {
+            t = { ...t, questions: splitQSnap.val().questions };
+          }
+        } catch (splitQErr) {
+          console.warn("Split questions fallback skipped:", splitQErr);
+        }
+      }
+
+      // Normalize sparse/object-keyed RTDB questions & options to deterministic arrays
+      if (t) {
+        const rawQ = t.questions;
+        const normalizedQ = Array.isArray(rawQ)
+          ? rawQ.filter(Boolean)
+          : rawQ && typeof rawQ === "object"
+            ? Object.values(rawQ).filter(Boolean)
+            : [];
+        t = {
+          ...t,
+          questions: normalizedQ.map((q) =>
+            q && q.options && !Array.isArray(q.options) && typeof q.options === "object"
+              ? { ...q, options: Object.values(q.options) }
+              : q,
+          ),
+        };
+      }
+
       // 🛡️ Defense-in-depth: strip answer keys even on client RTDB fallback
       if (t && !t.isLocal) {
         t = stripSensitiveTestData(t);
@@ -1145,7 +1473,30 @@ function StudentPortalContent() {
         setIsFetchingTest(false);
         return;
       }
-      if (t.isActive === false) {
+
+      const isOwnerOrAdminDemo =
+        isPrivilegedRole &&
+        (userRole === "admin" ||
+          Boolean(t.isLocal) ||
+          Boolean(currentUser?.uid && t.creatorUid === currentUser.uid));
+      const hasDemoSession =
+        isDemoLaunch ||
+        searchParams?.get("demo") === "true" ||
+        (typeof window !== "undefined" &&
+          sessionStorage.getItem("examitop_demo_examiner") === "true");
+      const allowDemoOnPaused = Boolean(
+        isOwnerOrAdminDemo && (hasDemoSession || isAutoJoin),
+      );
+
+      if (t.isDeletedByExaminer && !allowDemoOnPaused) {
+        const deletedMsg = "This examination is no longer available.";
+        if (isAutoJoin) setSysModal({ type: "error", msg: deletedMsg });
+        else setJoinError(deletedMsg);
+        setIsFetchingTest(false);
+        return;
+      }
+
+      if (t.isActive === false && !allowDemoOnPaused) {
         if (isAutoJoin)
           setSysModal({
             type: "error",
@@ -1155,6 +1506,15 @@ function StudentPortalContent() {
           setJoinError(
             "Intake Closed: The examiner is no longer accepting new candidate entries.",
           );
+        setIsFetchingTest(false);
+        return;
+      }
+
+      if (!Array.isArray(t.questions) || t.questions.length === 0) {
+        const emptyQMsg =
+          "This assessment currently has no playable questions configured.";
+        if (isAutoJoin) setSysModal({ type: "error", msg: emptyQMsg });
+        else setJoinError(emptyQMsg);
         setIsFetchingTest(false);
         return;
       }
@@ -1250,78 +1610,73 @@ function StudentPortalContent() {
         return;
       }
 
-      // THE 10K SCALING FIX 2: O(1) Duplicate Checker (Rescues 10GB Bandwidth)
-      let isAlreadyLive = false;
-      const checkRoll = safeRoll || "N/A"; // Kyunki establishPresence me humne yahi set kiya tha
-
-      // Poori list download karne ki jagah, sirf usi roll number ko query karo
-      const dupQuery = query(
-        ref(database, `live_sessions/${t.id}`),
-        orderByChild("roll"),
-        equalTo(checkRoll),
-      );
-
-      const liveSnap = await get(dupQuery);
-      if (liveSnap.exists()) {
-        const liveData = liveSnap.val();
-        // Cross-verify the exact name as well
-        isAlreadyLive = Object.values(liveData).some(
-          (session) => session.name.toLowerCase() === safeName.toLowerCase(),
+      // Skip O(N^2) collision query when roll number is blank / N/A
+      if (safeRoll && safeRoll !== "n/a") {
+        let isAlreadyLive = false;
+        const dupQuery = query(
+          ref(database, `live_sessions/${t.id}`),
+          orderByChild("roll"),
+          equalTo(safeRoll),
         );
 
-        // Agar student LIVE hai, aur uske paas local draft nahi hai (yani wo naye device ya incognito tab se aaya hai)
-        if (isAlreadyLive && !detectedDraftStr && !isCreator) {
-          const msg =
-            "Multiple Device Detected: You are already active in this exam on another device or tab.";
-          if (isAutoJoin) setSysModal({ type: "error", msg });
-          else setJoinError(msg);
-          setIsFetchingTest(false);
-          return;
+        const liveSnap = await get(dupQuery);
+        if (liveSnap.exists()) {
+          const liveData = liveSnap.val() || {};
+          isAlreadyLive = Object.values(liveData).some(
+            (session) =>
+              (session?.name || "").trim().toLowerCase() ===
+              safeName.toLowerCase(),
+          );
+
+          if (isAlreadyLive && !detectedDraftStr && !isCreator) {
+            const msg =
+              "Multiple Device Detected: You are already active in this exam on another device or tab.";
+            if (isAutoJoin) setSysModal({ type: "error", msg });
+            else setJoinError(msg);
+            setIsFetchingTest(false);
+            return;
+          }
         }
       }
 
-      // 🛡️ THE BULLETPROOF TIER BOUNCER LOGIC
+      // 🛡️ THE BULLETPROOF TIER BOUNCER LOGIC (Uses server-cached flag first to avoid 10K RTDB user reads)
       const creatorUid = t.creatorUid;
       if (creatorUid && !isCreator) {
-        try {
-          const creatorSnap = await get(ref(database, `users/${creatorUid}`));
-          if (creatorSnap.exists()) {
-            const creatorData = creatorSnap.val();
+        const currentSubsCount = t.submissionCount || 0;
+        const FREE_TIER_LIMIT = 10;
+        const isTestFree = t.tokenType === "free" || !t.tokenType;
 
-            // 1. Unlimited Pack Overrides Everything
-            const isUnlimited =
-              creatorData.is_unlimited === true ||
-              creatorData.plan === "unlimited";
-
-            const currentSubsCount = t.submissionCount || 0;
-
-            const FREE_TIER_LIMIT = 10;
-
-            // 🔥 THE MASTER CHECK:
-            // Agar Examiner Unlimited plan pe nahi hai, TOH test ka tag check karo
-            // Agar test "free" token se bana tha (ya old tests jinpe tag nahi hai), toh 10 ki limit lagegi
-            if (!isUnlimited) {
-              const isTestFree = t.tokenType === "free" || !t.tokenType;
-
-              if (isTestFree && currentSubsCount >= FREE_TIER_LIMIT) {
-                const limitMsg =
-                  "This exam has reached its maximum free-tier limit of 10 students. The Examiner needs a Premium Token or an Unlimited Plan for higher intakes.";
-
-                if (isAutoJoin) {
-                  setSysModal({ type: "error", msg: limitMsg });
-                } else {
-                  setJoinError(limitMsg);
-                }
-                setIsFetchingTest(false);
-                return; // ENTRY BLOCKED
+        if (isTestFree && currentSubsCount >= FREE_TIER_LIMIT) {
+          let isUnlimited = Boolean(t.creatorIsUnlimited);
+          if (t.creatorIsUnlimited === undefined) {
+            try {
+              const creatorSnap = await get(ref(database, `users/${creatorUid}`));
+              if (creatorSnap.exists()) {
+                const creatorData = creatorSnap.val();
+                isUnlimited =
+                  creatorData.is_unlimited === true ||
+                  creatorData.plan === "unlimited";
               }
+            } catch (tierErr) {
+              console.warn(
+                "Creator quota check bypassed at security boundary:",
+                tierErr,
+              );
             }
           }
-        } catch (tierErr) {
-          console.warn(
-            "Creator quota check bypassed at security boundary:",
-            tierErr,
-          );
+
+          if (!isUnlimited) {
+            const limitMsg =
+              "This exam has reached its maximum free-tier limit of 10 students. The Examiner needs a Premium Token or an Unlimited Plan for higher intakes.";
+
+            if (isAutoJoin) {
+              setSysModal({ type: "error", msg: limitMsg });
+            } else {
+              setJoinError(limitMsg);
+            }
+            setIsFetchingTest(false);
+            return;
+          }
         }
       }
 
@@ -1338,8 +1693,10 @@ function StudentPortalContent() {
           );
           if (draft) draft.isExpired = isExpired;
 
+          const isOwnerOrAdminDemo =
+            isCreator || userRole === "admin" || Boolean(t.isLocal);
           const isDeadDemoDraft =
-            isExaminerDemo &&
+            isOwnerOrAdminDemo &&
             Boolean(draft && (draft.isExpired || (draft.warnings || 0) >= 3));
 
           if (draft && (!isExpired || hasAnswers) && !isDeadDemoDraft) {
@@ -1371,113 +1728,6 @@ function StudentPortalContent() {
     handleJoinTestRef.current = handleJoinTest;
   });
 
-  const applySmartShuffle = (test) => {
-    const shouldShuffleQs = test.shuffleQs === true || test.randomOrder === true;
-    if (test.shuffleOpts === false && !shouldShuffleQs) return test;
-
-    let clonedTest = JSON.parse(JSON.stringify(test));
-
-    // 0. 🔥 NAYA FIX: Store original Question Index before any shuffling
-    clonedTest.questions = clonedTest.questions.map((q, idx) => {
-      q.originalQIdx = idx;
-      return q;
-    });
-
-    // 1. SHUFFLE OPTIONS (Intelligently)
-    if (test.shuffleOpts !== false) {
-      clonedTest.questions = clonedTest.questions.map((q) => {
-        if ((q.type === "mcq" || q.type === "msq") && q.options) {
-          const hasFixedOption = q.options.some((opt) => {
-            let lowerOpt = opt
-              .toLowerCase()
-              .replace(/<[^>]*>?/gm, "")
-              .trim();
-            return (
-              lowerOpt.includes("all of") ||
-              lowerOpt.includes("none of") ||
-              lowerOpt.includes("both ") ||
-              lowerOpt.includes("only ")
-            );
-          });
-
-          if (hasFixedOption) return q;
-
-          let standardOpts = q.options.map((opt, idx) => ({
-            text: opt,
-            originalIdx: idx,
-          }));
-
-          for (let i = standardOpts.length - 1; i > 0; i--) {
-            const j = Math.floor(Math.random() * (i + 1));
-            [standardOpts[i], standardOpts[j]] = [
-              standardOpts[j],
-              standardOpts[i],
-            ];
-          }
-
-          q.options = standardOpts.map((o) => o.text);
-          q.optionMap = standardOpts.map((o) => o.originalIdx); // 🔥 NAYA FIX: MAPPING SAVED HERE
-
-          let newCorrectArray = [];
-          if (q.correct) {
-            q.correct.forEach((cIdx) => {
-              let newIdx = standardOpts.findIndex(
-                (o) => o.originalIdx === cIdx,
-              );
-              if (newIdx !== -1) newCorrectArray.push(newIdx);
-            });
-          }
-          q.correct = newCorrectArray;
-        }
-        return q;
-      });
-    }
-
-    // 2. SHUFFLE QUESTIONS
-    if (shouldShuffleQs) {
-      const shuffleInPlace = (arr) => {
-        for (let i = arr.length - 1; i > 0; i--) {
-          const j = Math.floor(Math.random() * (i + 1));
-          [arr[i], arr[j]] = [arr[j], arr[i]];
-        }
-        return arr;
-      };
-
-      if (clonedTest.sections && clonedTest.sections.length > 0) {
-        const uniqueSections = Array.from(new Set(clonedTest.sections));
-        const usedIndices = new Set();
-        let finalShuffledQuestions = [];
-
-        uniqueSections.forEach((sec, secIdx) => {
-          const sectionQs = [];
-          clonedTest.questions.forEach((q, idx) => {
-            if (usedIndices.has(idx)) return;
-            const belongs = q.section === sec || (!q.section && secIdx === 0);
-            if (belongs) {
-              usedIndices.add(idx);
-              sectionQs.push(q);
-            }
-          });
-          shuffleInPlace(sectionQs);
-          finalShuffledQuestions = [...finalShuffledQuestions, ...sectionQs];
-        });
-
-        // Never drop questions whose section isn't listed in clonedTest.sections
-        const leftoverQs = clonedTest.questions.filter((_, idx) => !usedIndices.has(idx));
-        if (leftoverQs.length > 0) {
-          shuffleInPlace(leftoverQs);
-          finalShuffledQuestions = [...finalShuffledQuestions, ...leftoverQs];
-        }
-
-        clonedTest.questions = finalShuffledQuestions;
-      } else {
-        shuffleInPlace(clonedTest.questions);
-      }
-    }
-
-    return clonedTest;
-  };
-
   // --- START EXAM LOGIC ---
   const startExam = () => {
     if (!activeTest) return;
@@ -1490,6 +1740,8 @@ function StudentPortalContent() {
           .catch((err) => console.log("Fullscreen blocked:", err));
     }
 
+    let startedQuestions = activeTest.questions || [];
+    let startedAnswers = [];
     const totalDurationMs = (activeTest.duration || 60) * 60 * 1000;
     qTimeRef.current = {};
 
@@ -1502,6 +1754,8 @@ function StudentPortalContent() {
         draftToResume.answers,
         restoredQuestions.length,
       );
+      startedQuestions = restoredQuestions;
+      startedAnswers = safeAnswers;
       const startQ = Math.min(
         Math.max(0, Number(draftToResume.curQ) || 0),
         Math.max(0, restoredQuestions.length - 1),
@@ -1564,6 +1818,8 @@ function StudentPortalContent() {
         val: null,
         marked: false,
       }));
+      startedQuestions = shuffledTest.questions;
+      startedAnswers = initialAnswers;
       setAnswers(initialAnswers);
       setCurQ(0);
       activeQIdxRef.current = 0;
@@ -1577,8 +1833,7 @@ function StudentPortalContent() {
 
     // Lock & reconcile immutable server start timestamp for candidates (anti cache-clear / incognito reset)
     if (!activeTest.isLocal && !isExaminerDemo && auth.currentUser) {
-      auth.currentUser
-        .getIdToken()
+      resolveTokenBounded(auth.currentUser, false, 5000)
         .then((token) =>
           fetch("/api/exam/fetch", {
             method: "POST",
@@ -1601,7 +1856,10 @@ function StudentPortalContent() {
           const serverEndTime = Number(data.startedAt) + totalDurationMs;
           endTimeRef.current = serverEndTime;
           if (serverEndTime <= Date.now() + clockOffset) {
-            handleAutoExpireSubmit();
+            handleAutoExpireSubmit({
+              questions: startedQuestions,
+              answers: startedAnswers,
+            });
           } else {
             persistExamDraftRef.current?.();
           }
@@ -1648,7 +1906,6 @@ function StudentPortalContent() {
     setVisitedQs((prev) => (prev[newIdx] ? prev : { ...prev, [newIdx]: true }));
     setCurQ(newIdx);
     setIsMobilePaletteOpen(false);
-    persistExamDraftRef.current?.();
   };
 
   // --- O(1) QUESTION SELECTION GUARD ---
@@ -1675,41 +1932,6 @@ function StudentPortalContent() {
       return false;
     }
     return true;
-  };
-
-  const handleVirtualKey = (key) => {
-    let cur = answers[curQ]?.val !== null && answers[curQ]?.val !== undefined ? String(answers[curQ].val) : "";
-    if (cur === "NaN" || cur === "undefined" || cur === "null") cur = "";
-
-    if (key === "backspace") {
-      cur = cur.slice(0, -1);
-      if (cur === "-" || cur === "") {
-        pickInt(curQ, "");
-      } else {
-        pickInt(curQ, cur);
-      }
-    } else if (key === "clear") {
-      clearAns(curQ);
-    } else if (key === "-") {
-      if (cur.startsWith("-")) {
-        cur = cur.slice(1);
-      } else {
-        cur = "-" + cur;
-      }
-      pickInt(curQ, cur);
-    } else if (key === ".") {
-      if (!cur.includes(".")) {
-        if (cur === "" || cur === "-") cur = cur + "0.";
-        else cur = cur + ".";
-        pickInt(curQ, cur);
-      }
-    } else {
-      // Numerical Digits 0-9
-      if (cur === "0") cur = key;
-      else if (cur === "-0") cur = "-" + key;
-      else if (cur.length < 16) cur += key;
-      pickInt(curQ, cur);
-    }
   };
 
   const pickMCQ = (qIndex, optIndex) => {
@@ -1789,6 +2011,41 @@ function StudentPortalContent() {
       next[qIndex] = { ...next[qIndex], val: null };
       return next;
     });
+  };
+
+  const handleVirtualKey = (key) => {
+    let cur = answers[curQ]?.val !== null && answers[curQ]?.val !== undefined ? String(answers[curQ].val) : "";
+    if (cur === "NaN" || cur === "undefined" || cur === "null") cur = "";
+
+    if (key === "backspace") {
+      cur = cur.slice(0, -1);
+      if (cur === "-" || cur === "") {
+        pickInt(curQ, "");
+      } else {
+        pickInt(curQ, cur);
+      }
+    } else if (key === "clear") {
+      clearAns(curQ);
+    } else if (key === "-") {
+      if (cur.startsWith("-")) {
+        cur = cur.slice(1);
+      } else {
+        cur = "-" + cur;
+      }
+      pickInt(curQ, cur);
+    } else if (key === ".") {
+      if (!cur.includes(".")) {
+        if (cur === "" || cur === "-") cur = cur + "0.";
+        else cur = cur + ".";
+        pickInt(curQ, cur);
+      }
+    } else {
+      // Numerical Digits 0-9
+      if (cur === "0") cur = key;
+      else if (cur === "-0") cur = "-" + key;
+      else if (cur.length < 16) cur += key;
+      pickInt(curQ, cur);
+    }
   };
 
   const getLabel = (type) =>
@@ -1898,7 +2155,7 @@ function StudentPortalContent() {
     }
   };
 
-  // --- SECURE SUBMISSION LOGIC (Dumb Client Version) ---
+  // --- SECURE ZERO-DEADLOCK SUBMISSION PIPELINE ---
   const handleFinalSubmit = async (options = {}) => {
     const isAuto = options?.isAuto === true;
     if (!activeTest) return;
@@ -1908,164 +2165,120 @@ function StudentPortalContent() {
     submissionInFlightRef.current = true;
     skipDraftFlushRef.current = true;
     clearTimeout(draftDebounceTimerRef.current);
-    isActionLockedRef.current = true; // STRICT LOCK (Prevents double clicks)
+    clearTimeout(autoSubmitTimerRef.current);
+    isActionLockedRef.current = true;
     setCheatWarning(null);
     setZoomFigure(null);
     setIsMobilePaletteOpen(false);
     setIsRoughPadOpen(false);
-    setIsSubmitting(true); // SPINNER TRIGGER
+    setIsSubmitting(true);
     recordActiveQuestionTime();
 
-    // 1. CREATE LIGHTWEIGHT PAYLOAD (Mapping shuffled back to Master Paper)
-    const sourceQuestions =
-      options?.questions || activeTest.questions || [];
-    const sourceAnswers = options?.answers || answers || [];
+    const apiPayload =
+      options?.prebuiltPayload || buildSubmissionPayload(options);
 
-    const rawAnswers = sourceAnswers.map((ans, i) => {
-      let actualQ = sourceQuestions[i];
-      let origQIdx =
-        actualQ?.originalQIdx !== undefined ? actualQ.originalQIdx : i;
-
-      let origVal = ans?.val ?? null;
-      //Reverse map the selected option to its original backend index
-      if (
-        origVal !== null &&
-        (actualQ?.type === "mcq" || actualQ?.type === "msq") &&
-        actualQ?.optionMap
-      ) {
-        if (Array.isArray(origVal)) {
-          // Safe filter to prevent malformed data
-          origVal = origVal
-            .map((v) => actualQ.optionMap[v])
-            .filter((v) => v !== undefined);
-        } else {
-          origVal =
-            actualQ.optionMap[origVal] !== undefined
-              ? actualQ.optionMap[origVal]
-              : null;
-        }
-      }
-
-      // Sanitize integer / partial inputs before submission
-      if (typeof origVal === "string") {
-        let trimmed = origVal.trim();
-        if (
-          trimmed === "" ||
-          trimmed === "-" ||
-          trimmed === "." ||
-          trimmed === "-." ||
-          trimmed === "-0."
-        ) {
-          origVal = null;
-        }
-      }
-      return {
-        qIndex: origQIdx,
-        val: origVal,
-      };
-    });
-
-    // Ensure time spent is also mapped to original backend question indices
-    let mappedQTime = {};
-    const sourceQTime = options?.qTime || qTimeRef.current || {};
-    Object.keys(sourceQTime).forEach((shuffledIdx) => {
-      let origQIdx =
-        sourceQuestions[shuffledIdx]?.originalQIdx !== undefined
-          ? sourceQuestions[shuffledIdx].originalQIdx
-          : shuffledIdx;
-      mappedQTime[origQIdx] = sourceQTime[shuffledIdx];
-    });
-
-    const totalSecondsGiven = activeTest.duration
-      ? activeTest.duration * 60
-      : 0;
-    const exactRemaining = Math.max(
-      0,
-      Math.floor((endTimeRef.current - getTrueNow()) / 1000),
-    );
-    const secondsSpent =
-      totalSecondsGiven > 0 ? totalSecondsGiven - exactRemaining : 0;
-    const timeTakenStr = formatExamTime(secondsSpent);
-
-    const apiPayload = {
-      testId: activeTest.id,
-      student: {
-        uid: currentUser?.uid || auth.currentUser?.uid || "anonymous",
-        name: name || "Student",
-        roll: roll || "",
-      },
-      answers: rawAnswers,
-      timeTaken: timeTakenStr,
-      timeSpentPerQuestion: mappedQTime, // Sent mapped time
-      cheatLogs: options?.cheatLogs || cheatLogsRef.current || [],
-    };
-
-    // EXPLICITLY KILL LIVE COUNTER
-    if (presenceRefTarget.current && navigator.onLine) {
-      try {
-        await remove(presenceRefTarget.current);
-        await onDisconnect(presenceRefTarget.current).cancel();
-      } catch (e) {
-        console.error(e);
-      }
-    }
-
-    // 🛡️ O(K_test) CLEANUP: Remove indexed drafts and session markers cleanly
     const uidSafe = currentUser?.uid || auth.currentUser?.uid || "nouid";
     const safeName = (name || "").trim() || "guest";
     const safeRoll = (roll || "").trim().toLowerCase() || "noroll";
-    removeDraftsForTest(
-      activeTest.id,
-      buildDraftStorageKey(activeTest.id, safeName, safeRoll, uidSafe),
-      buildDraftStorageKey(activeTest.id, safeName, safeRoll, "nouid"),
-    );
-    sessionStorage.removeItem("examitop_active_exam");
+    const clearActiveExamDrafts = () => {
+      removeDraftsForTest(
+        activeTest.id,
+        buildDraftStorageKey(activeTest.id, safeName, safeRoll, uidSafe),
+        buildDraftStorageKey(activeTest.id, safeName, safeRoll, "nouid"),
+      );
+      try {
+        sessionStorage.removeItem("examitop_active_exam");
+      } catch {
+        /* ignore restricted storage */
+      }
+    };
 
-    // OFFLINE VAULT SYNC LOGIC
-    if (!navigator.onLine && !activeTest.isLocal) {
-      const pending = dedupePendingSubmissions([
-        ...JSON.parse(localStorage.getItem(PENDING_SUBS_KEY) || "[]"),
-        { testId: activeTest.id, payload: apiPayload },
-      ]);
-      localStorage.setItem(PENDING_SUBS_KEY, JSON.stringify(pending));
+    // Bounded non-blocking presence teardown (never stalls submission on dead WiFi)
+    if (
+      presenceRefTarget.current &&
+      (typeof navigator === "undefined" || navigator.onLine)
+    ) {
+      await Promise.race([
+        Promise.allSettled([
+          remove(presenceRefTarget.current),
+          onDisconnect(presenceRefTarget.current).cancel(),
+        ]),
+        new Promise((resolve) => setTimeout(resolve, 1200)),
+      ]).catch(() => {});
+    }
 
-      if (document.fullscreenElement && document.exitFullscreen)
-        document.exitFullscreen().catch((e) => {});
+    // Immediate safe Offline Vault persistence BEFORE network call (guaranteed zero data loss)
+    if (!activeTest.isLocal) {
+      upsertPendingSubmissionSafe(activeTest.id, apiPayload);
+    }
+
+    if (typeof navigator !== "undefined" && !navigator.onLine && !activeTest.isLocal) {
+      clearActiveExamDrafts();
+      if (document.fullscreenElement && document.exitFullscreen) {
+        document.exitFullscreen().catch(() => {});
+      }
       setStep("offline_saved");
-      setIsSubmitting(false); // Remove spinner
+      setIsSubmitting(false);
       return;
     }
 
     try {
       if (!activeTest.isLocal) {
+        // Wait briefly for Google auth hydration if logged in; only create anonymous user for genuine guests
         if (!auth.currentUser) {
-          await signInAnonymously(auth).catch(() => {});
+          if (currentUser?.uid) {
+            await Promise.race([
+              auth.authStateReady?.() || Promise.resolve(),
+              new Promise((resolve) => setTimeout(resolve, 2500)),
+            ]).catch(() => {});
+          } else {
+            await signInAnonymously(auth).catch(() => {});
+          }
         }
         if (auth.currentUser?.uid) {
           apiPayload.student.uid = auth.currentUser.uid;
         }
-        // 2. SEND TO EVALUATION ENGINE (With bounded backoff for 10K+ submit bursts)
-        const token = auth.currentUser
-          ? await auth.currentUser.getIdToken(true)
+
+        // Cached JWT first + 18s AbortController per attempt + 1 forced-refresh retry on 401/403
+        let token = auth.currentUser
+          ? await resolveTokenBounded(auth.currentUser, false, 5000).catch(() => "")
           : "";
-        const response = await postEvaluateWithBackoff(
+        let response = await postEvaluateWithBackoff(
           "/api/evaluate",
           apiPayload,
           token,
           2,
+          18000,
         );
 
-        //Pehle raw text lo, phir JSON me convert karo
+        if ((response.status === 401 || response.status === 403) && auth.currentUser) {
+          const freshToken = await resolveTokenBounded(
+            auth.currentUser,
+            true,
+            5000,
+          ).catch(() => "");
+          if (freshToken && freshToken !== token) {
+            token = freshToken;
+            response = await postEvaluateWithBackoff(
+              "/api/evaluate",
+              apiPayload,
+              token,
+              0,
+              18000,
+            );
+          }
+        }
+
         const responseText = await response.text();
         let result;
         try {
           result = JSON.parse(responseText);
-        } catch (jsonError) {
+        } catch {
           console.error(
-            "Backend returned HTML instead of JSON. Server crashed!",
-            responseText,
+            "Backend returned non-JSON response:",
+            responseText?.slice?.(0, 300),
           );
-          throw new Error("Backend API crashed.");
+          throw new Error("Backend evaluation server error.");
         }
 
         if (!response.ok || !result.success) {
@@ -2075,10 +2288,15 @@ function StudentPortalContent() {
           const isPermanentReject = Boolean(
             result.message &&
               (result.message.includes("Duplicate") ||
-                result.message.includes("Test not found")),
+                result.message.includes("Test not found") ||
+                result.message.includes("10-candidate")),
           );
 
-          // P1.2 FIX: Don't unlock if time is already up! Check authoritative endTimeRef.
+          if (isPermanentReject) {
+            removePendingSubmissionByTestId(activeTest.id);
+            clearActiveExamDrafts();
+          }
+
           const hasTimeLeft = endTimeRef.current
             ? endTimeRef.current - getTrueNow() > 0
             : true;
@@ -2099,20 +2317,25 @@ function StudentPortalContent() {
                 }
               } else if (
                 result.message &&
-                result.message.includes("Test not found")
+                (result.message.includes("Test not found") ||
+                  result.message.includes("10-candidate"))
               ) {
-                router.replace("/student"); // Completely invalid test, force exit
+                router.replace("/student");
               }
             },
           });
           return;
         }
+
+        // Confirmed 200 OK: safe to clear offline queue entry and exam drafts now!
+        removePendingSubmissionByTestId(activeTest.id);
       }
 
-      if (document.fullscreenElement && document.exitFullscreen)
-        document.exitFullscreen().catch((e) => {});
+      clearActiveExamDrafts();
+      if (document.fullscreenElement && document.exitFullscreen) {
+        document.exitFullscreen().catch(() => {});
+      }
 
-      // SUCCESS REDIRECT (No Popup, direct to results)
       writeRouteUiState("student_join_form", null);
       if (isExaminerDemo) {
         if (typeof window !== "undefined") {
@@ -2141,14 +2364,12 @@ function StudentPortalContent() {
       submissionInFlightRef.current = false;
       setIsSubmitting(false);
 
-      // Immediate deduplicated force-save to Offline Vault
-      const pending = dedupePendingSubmissions([
-        ...JSON.parse(localStorage.getItem(PENDING_SUBS_KEY) || "[]"),
-        { testId: activeTest.id, payload: apiPayload },
-      ]);
-      localStorage.setItem(PENDING_SUBS_KEY, JSON.stringify(pending));
+      // Guaranteed Offline Vault backup + safe quota eviction
+      if (!activeTest.isLocal) {
+        upsertPendingSubmissionSafe(activeTest.id, apiPayload);
+        clearActiveExamDrafts();
+      }
 
-      // Only unlock the exam UI if authoritative timer still has time remaining
       const hasTimeLeft = endTimeRef.current
         ? endTimeRef.current - getTrueNow() > 0
         : true;
@@ -2158,7 +2379,7 @@ function StudentPortalContent() {
 
       setSysModal({
         type: "error",
-        msg: "Network dropped during submission! Your exam has been securely locked in the Offline Vault and will auto-sync when internet returns.",
+        msg: "Connection interrupted or timed out! Your submission is safely backed up in your Offline Vault and will auto-sync as soon as internet returns.",
         action: () => {
           setStep("offline_saved");
         },

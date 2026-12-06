@@ -6,6 +6,7 @@ import { useData } from "../../context/DataContext";
 import { useRouter } from "next/navigation";
 import { database } from "../../lib/firebase";
 import { ref, get } from "firebase/database";
+import { authFetchJson } from "../../lib/authFetch";
 import { motion } from "framer-motion";
 import {
   beginSync,
@@ -77,9 +78,17 @@ export default function ExaminerDashboard() {
     if (!uid) return;
     beginSync("dashboard_profile");
     try {
-      const snap = await get(ref(database, `users/${uid}`));
+      const [snap, followerRes] = await Promise.all([
+        get(ref(database, `users/${uid}`)),
+        authFetchJson("/api/examiner/followers-count", {}).catch(() => null),
+      ]);
       if (snap.exists()) {
         const data = snap.val();
+        const serverFollowerCount =
+          followerRes?.res?.ok &&
+          typeof followerRes?.data?.followerCount === "number"
+            ? followerRes.data.followerCount
+            : null;
         const profileObj = {
           tokens: {
             free:
@@ -91,7 +100,10 @@ export default function ExaminerDashboard() {
               data.is_unlimited || data.plan === "unlimited",
             ),
           },
-          followersCount: Number(data.followerCount) || 0,
+          followersCount:
+            serverFollowerCount !== null
+              ? serverFollowerCount
+              : Number(data.followerCount) || 0,
           examinerCode:
             data.examinerId || data.rollNo || data.examinerCode || "",
         };
