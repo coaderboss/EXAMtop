@@ -1,0 +1,294 @@
+// src/app/api/auth/bootstrap/route.js
+/**
+ * Server-Authoritative Identity Provisioning, Onboarding Lock & Account Deletion API.
+ * Fixes race conditions between auth listeners and popup flows, guarantees collision-safe
+ * examinerId issuance, enforces email verification & revocation, and hides blacklist emails.
+ */
+import { NextResponse } from "next/server";
+import { adminDb, adminAuth } from "../../../../lib/firebaseAdmin";
+import { isValidFirebaseKey } from "../../../../lib/securityValidators";
+import {
+  makeEmailBlacklistKeys,
+  sanitizeIntendedRole,
+  generateUniqueExaminerId,
+  buildServerUserRecord,
+} from "../../../../lib/authBootstrapEngine";
+
+export const dynamic = "force-dynamic";
+
+async function loadExistingExaminerIds() {
+  const snap = await adminDb
+    .ref("users")
+    .orderByChild("role")
+    .equalTo("examiner")
+    .once("value");
+  const ids = new Set();
+  if (snap.exists()) {
+    for (const u of Object.values(snap.val() || {})) {
+      if (u?.examinerId) ids.add(String(u.examinerId));
+    }
+  }
+  return ids;
+}
+
+async function checkEmailBlacklist(email) {
+  const keys = makeEmailBlacklistKeys(email);
+  if (keys.length === 0) return false;
+  const snaps = await Promise.all(
+    keys.map((k) => adminDb.ref(`claimed_free_tokens/${k}`).once("value")),
+  );
+  return snaps.some((s) => s.exists());
+}
+
+function toClientSafeProfile(userData, decodedToken) {
+  return {
+    uid: userData.uid || decodedToken.uid,
+    email: userData.email || decodedToken.email || null,
+    photoURL: decodedToken.picture || null,
+    displayName:
+      userData.legalName ||
+      userData.name ||
+      decodedToken.name ||
+      (decodedToken.email ? decodedToken.email.split("@")[0] : "User"),
+    role: userData.role || "student",
+    profileLocked: Boolean(userData.profileLocked),
+    rollNo: userData.rollNo || null,
+    examinerId: userData.examinerId || null,
+    college: userData.college || "",
+    available_quota:
+      userData.available_quota !== undefined ? userData.available_quota : 3,
+    free_tokens: userData.free_tokens,
+    premium_tokens: userData.premium_tokens,
+    is_unlimited: Boolean(userData.is_unlimited || userData.plan === "unlimited"),
+  };
+}
+
+export async function POST(req) {
+  try {
+    if (!adminAuth || !adminDb) {
+      return NextResponse.json(
+        { success: false, message: "Authentication service unavailable." },
+        { status: 500 },
+      );
+    }
+
+    const authHeader = req.headers.get("authorization");
+    if (!authHeader || !authHeader.startsWith("Bearer ")) {
+      return NextResponse.json(
+        { success: false, message: "Unauthorized: Missing token." },
+        { status: 401 },
+      );
+    }
+
+    const token = authHeader.split("Bearer ")[1]?.trim();
+    if (!token) {
+      return NextResponse.json(
+        { success: false, message: "Unauthorized: Empty token." },
+        { status: 401 },
+      );
+    }
+
+    let decodedToken;
+    try {
+      decodedToken = await adminAuth.verifyIdToken(token, true);
+    } catch (err) {
+      const revoked =
+        err?.code === "auth/id-token-revoked" ||
+        err?.code === "auth/user-disabled";
+      return NextResponse.json(
+        {
+          success: false,
+          code: revoked ? "ACCOUNT_REVOKED" : "INVALID_TOKEN",
+          message: revoked
+            ? "Account access has been suspended or revoked."
+            : "Unauthorized: Invalid or expired token.",
+        },
+        { status: revoked ? 403 : 401 },
+      );
+    }
+
+    const uid = decodedToken.uid;
+    if (!uid || !isValidFirebaseKey(uid)) {
+      return NextResponse.json(
+        { success: false, message: "Invalid account identity." },
+        { status: 400 },
+      );
+    }
+
+    if (decodedToken.firebase?.sign_in_provider === "anonymous") {
+      return NextResponse.json(
+        { success: false, message: "Anonymous users cannot bootstrap accounts." },
+        { status: 403 },
+      );
+    }
+
+    const email = String(decodedToken.email || "").trim().toLowerCase();
+    const isOfficialAccount = email.endsWith("@examitop.in");
+    const isPasswordProvider =
+      decodedToken.firebase?.sign_in_provider === "password";
+
+    if (isPasswordProvider && !decodedToken.email_verified && !isOfficialAccount) {
+      return NextResponse.json(
+        {
+          success: false,
+          code: "EMAIL_NOT_VERIFIED",
+          message: "Please verify your email address before activating your profile.",
+        },
+        { status: 403 },
+      );
+    }
+
+    const body = await req.json().catch(() => ({}));
+    const action = String(body?.action || "ensure").trim();
+    const userRef = adminDb.ref(`users/${uid}`);
+
+    // --- ACCOUNT SELF-DELETION (Server-Authoritative Cleanup + Blacklist) ---
+    if (action === "delete_account") {
+      const existingSnap = await userRef.once("value");
+      const targetEmail = email || existingSnap.val()?.email || "";
+      const blacklistKeys = makeEmailBlacklistKeys(targetEmail);
+
+      const updates = {};
+      for (const k of blacklistKeys) {
+        updates[`claimed_free_tokens/${k}`] = true;
+      }
+      updates[`users/${uid}`] = null;
+
+      await adminDb.ref().update(updates);
+      await adminAuth.revokeRefreshTokens(uid).catch(() => {});
+      await adminAuth.deleteUser(uid);
+
+      return NextResponse.json({
+        success: true,
+        message: "Account permanently deleted.",
+      });
+    }
+
+    const existingSnap = await userRef.once("value");
+    if (existingSnap.exists()) {
+      const existingData = existingSnap.val() || {};
+      if (existingData.isBlocked === true) {
+        return NextResponse.json(
+          {
+            success: false,
+            code: "ACCOUNT_SUSPENDED",
+            message: "This account has been suspended by an administrator.",
+          },
+          { status: 403 },
+        );
+      }
+
+      // Lock onboarding profile atomically (and prevent re-unlock or overwrite)
+      if (action === "lock_profile") {
+        if (existingData.profileLocked) {
+          return NextResponse.json(
+            {
+              success: false,
+              code: "ALREADY_LOCKED",
+              message: "Profile identity is already permanently locked.",
+            },
+            { status: 409 },
+          );
+        }
+
+        const legalName = String(body?.legalName || "").trim();
+        const identifier = String(body?.identifier || "").trim();
+        if (legalName.length < 2 || legalName.length > 100) {
+          return NextResponse.json(
+            { success: false, message: "Official full name (2-100 chars) is required." },
+            { status: 400 },
+          );
+        }
+
+        const role = existingData.role || "student";
+        if (role === "examiner" && (identifier.length < 2 || identifier.length > 120)) {
+          return NextResponse.json(
+            { success: false, message: "Institution / College name is required for Examiners." },
+            { status: 400 },
+          );
+        }
+        if (role === "student" && (identifier.length < 2 || identifier.length > 40)) {
+          return NextResponse.json(
+            { success: false, message: "Roll Number / Student ID (2-40 chars) is required for Students." },
+            { status: 400 },
+          );
+        }
+
+        const patch = {
+          legalName,
+          name: existingData.name || legalName,
+          profileLocked: true,
+        };
+
+        if (role === "student") {
+          patch.rollNo = identifier.toUpperCase().slice(0, 40);
+        } else if (role === "examiner") {
+          patch.college = identifier.slice(0, 120);
+          if (!existingData.examinerId) {
+            const existingIds = await loadExistingExaminerIds();
+            patch.examinerId = generateUniqueExaminerId(existingIds);
+          }
+        }
+
+        await userRef.update(patch);
+        const refreshed = (await userRef.once("value")).val() || {
+          ...existingData,
+          ...patch,
+        };
+        return NextResponse.json({
+          success: true,
+          profile: toClientSafeProfile(refreshed, decodedToken),
+        });
+      }
+
+      // Safety backfill: legacy manual-email examiners missing an examinerId
+      if (existingData.role === "examiner" && !existingData.examinerId) {
+        const existingIds = await loadExistingExaminerIds();
+        const generatedId = generateUniqueExaminerId(existingIds);
+        await userRef.update({ examinerId: generatedId });
+        existingData.examinerId = generatedId;
+      }
+
+      return NextResponse.json({
+        success: true,
+        profile: toClientSafeProfile(existingData, decodedToken),
+      });
+    }
+
+    // --- BRAND NEW USER ATOMIC PROVISIONING (Eliminates Popup/AuthState Race) ---
+    const intendedRole = sanitizeIntendedRole(body?.intendedRole);
+    const hasClaimed = await checkEmailBlacklist(email);
+    const existingExaminerIds =
+      intendedRole === "examiner" ? await loadExistingExaminerIds() : new Set();
+
+    const candidateRecord = buildServerUserRecord({
+      uid,
+      email,
+      displayName: body?.displayName || decodedToken.name || "",
+      intendedRole,
+      hasClaimedFreeTokens: hasClaimed,
+      college: body?.college || "",
+      rollNo: body?.rollNo || "",
+      lockProfileImmediately: Boolean(body?.lockProfileImmediately),
+      existingExaminerIds,
+    });
+
+    const txResult = await userRef.transaction((currentData) => {
+      if (currentData) return currentData; // Never overwrite concurrent creator
+      return candidateRecord;
+    });
+
+    const finalRecord = txResult.snapshot?.val() || candidateRecord;
+    return NextResponse.json({
+      success: true,
+      created: Boolean(txResult.committed),
+      profile: toClientSafeProfile(finalRecord, decodedToken),
+    });
+  } catch (error) {
+    console.error("Auth bootstrap error:", error);
+    return NextResponse.json(
+      { success: false, message: "Authentication bootstrap server error." },
+      { status: 500 },
+    );
+  }
+}

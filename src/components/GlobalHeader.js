@@ -8,7 +8,7 @@ import { database } from '../lib/firebase';
 import { ref, update, remove } from 'firebase/database';
 
 export default function GlobalHeader() {
-  const { currentUser, userRole, loginWithGoogle, logout } = useAuth();
+  const { currentUser, userRole, loginWithGoogle, deleteMyAccount, logout } = useAuth();
   const pathname = usePathname();
   const router = useRouter();
 
@@ -88,17 +88,13 @@ export default function GlobalHeader() {
 
   const deleteAccount = async () => {
       if (confirm("DANGER: Are you absolutely sure you want to permanently delete your account? All your data will be lost.")) {
-          try {
-              // Delete from DB first
-              await remove(ref(database, `users/${currentUser.uid}`));
-              // Then delete auth user
-              if(currentUser.delete) await currentUser.delete();
-              else await logout(); // Fallback
-              
+          const res = await deleteMyAccount();
+          if (res?.success) {
               setShowProfile(false);
-              router.push('/');
               alert("Account deleted successfully.");
-          } catch (e) { alert("Failed to delete account. You may need to re-login first."); }
+          } else {
+              alert(res?.error || "Failed to delete account. You may need to re-login first.");
+          }
       }
   };
 

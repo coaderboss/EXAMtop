@@ -39,10 +39,23 @@ export async function verifyCaller(req) {
 
   try {
     const decodedToken = await adminAuth.verifyIdToken(token, true);
+    const email = decodedToken.email || null;
+    const isOfficialAccount = Boolean(email && email.toLowerCase().endsWith("@examitop.in"));
+    if (
+      decodedToken.firebase?.sign_in_provider === "password" &&
+      !decodedToken.email_verified &&
+      !isOfficialAccount
+    ) {
+      return {
+        authorized: false,
+        status: 403,
+        message: "Email verification required before accessing this resource.",
+      };
+    }
     return {
       authorized: true,
       callerUid: decodedToken.uid,
-      email: decodedToken.email || null,
+      email,
     };
   } catch (err) {
     const isRevoked =
@@ -76,42 +89,26 @@ export async function verifyTestOwnerOrAdmin(req, testId, legacyKey) {
     };
   }
 
-  const authHeader = req.headers.get("authorization");
-  if (!authHeader || !authHeader.startsWith("Bearer ")) {
-    return {
-      authorized: false,
-      status: 401,
-      message: "Unauthorized: Missing or invalid authorization token.",
-    };
-  }
+  const authCheck = await verifyCaller(req);
+  if (!authCheck.authorized) return authCheck;
+  const { callerUid } = authCheck;
 
-  const token = authHeader.split("Bearer ")[1]?.trim();
-  if (!token) {
-    return {
-      authorized: false,
-      status: 401,
-      message: "Unauthorized: Token empty.",
-    };
-  }
-
-  let callerUid;
-  try {
-    const decodedToken = await adminAuth.verifyIdToken(token);
-    callerUid = decodedToken.uid;
-  } catch (err) {
-    return {
-      authorized: false,
-      status: 401,
-      message: "Unauthorized: Invalid or expired token.",
-    };
-  }
-
-  // 1. Check if caller is an Admin
+  // 1. Check if caller is blocked or an Admin
   let isAdmin = false;
   try {
     const userSnap = await adminDb.ref(`users/${callerUid}`).once("value");
-    if (userSnap.exists() && userSnap.val()?.role === "admin") {
-      isAdmin = true;
+    if (userSnap.exists()) {
+      const userData = userSnap.val() || {};
+      if (userData.isBlocked === true) {
+        return {
+          authorized: false,
+          status: 403,
+          message: "Forbidden: Account access has been suspended.",
+        };
+      }
+      if (userData.role === "admin") {
+        isAdmin = true;
+      }
     }
   } catch (e) {
     console.warn("User role lookup warning in authGuard:", e);

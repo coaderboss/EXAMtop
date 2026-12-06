@@ -36,10 +36,20 @@ export async function POST(req) {
 
     let decodedToken;
     try {
-      decodedToken = await adminAuth.verifyIdToken(idToken);
+      decodedToken = await adminAuth.verifyIdToken(idToken, true);
     } catch (authError) {
+      const revoked =
+        authError?.code === "auth/id-token-revoked" ||
+        authError?.code === "auth/user-disabled";
       console.error("Token verification failed:", authError.message);
-      return NextResponse.json({ error: "Invalid token" }, { status: 403 });
+      return NextResponse.json(
+        {
+          error: revoked
+            ? "Account access has been suspended or revoked."
+            : "Invalid token",
+        },
+        { status: revoked ? 403 : 401 },
+      );
     }
 
     const uid = decodedToken.uid;
@@ -50,9 +60,28 @@ export async function POST(req) {
       );
     }
 
-    // 🛡️ SEC-ROLE: Enforce server-side Examiner/Admin role before quota or DB writes
-    const roleSnap = await adminDb.ref(`users/${uid}/role`).once("value");
-    const roleVal = roleSnap.val();
+    const callerEmail = String(decodedToken.email || "").toLowerCase();
+    if (
+      decodedToken.firebase?.sign_in_provider === "password" &&
+      !decodedToken.email_verified &&
+      !callerEmail.endsWith("@examitop.in")
+    ) {
+      return NextResponse.json(
+        { error: "Please verify your email address before publishing exams." },
+        { status: 403 },
+      );
+    }
+
+    // 🛡️ SEC-ROLE: Enforce server-side Examiner/Admin role and block status before quota or DB writes
+    const userSnap = await adminDb.ref(`users/${uid}`).once("value");
+    const userRecord = userSnap.val() || {};
+    if (userRecord.isBlocked === true) {
+      return NextResponse.json(
+        { error: "Forbidden: Account access has been suspended." },
+        { status: 403 },
+      );
+    }
+    const roleVal = userRecord.role;
     if (roleVal !== "examiner" && roleVal !== "admin") {
       return NextResponse.json(
         { error: "Forbidden: Only authorized examiners can publish exams." },
