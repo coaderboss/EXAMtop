@@ -46,6 +46,7 @@ import {
   endSync,
   getSwrCache,
   setSwrCache,
+  invalidateSwrKeys,
   broadcastCacheInvalidation,
   readRouteUiState,
   writeRouteUiState,
@@ -155,6 +156,8 @@ export default function CreateTest() {
   const latestDraftRef = useRef(null);
   const latestCursorRef = useRef(null);
   const draftHydratedRef = useRef(false);
+  const isPublishingRef = useRef(false);
+  const publishAbortRef = useRef(null);
 
   useEffect(() => {
     return () => {
@@ -163,6 +166,14 @@ export default function CreateTest() {
       clearTimeout(symbolFocusTimerRef.current);
       clearTimeout(autoSaveTimerRef.current);
       clearTimeout(cursorSaveTimerRef.current);
+      if (publishAbortRef.current) {
+        try {
+          publishAbortRef.current.abort();
+        } catch {
+          /* ignore */
+        }
+      }
+      isPublishingRef.current = false;
     };
   }, []);
 
@@ -616,7 +627,12 @@ export default function CreateTest() {
     beginSync("create_quota");
     if (!silent) setIsFetchingQuota(true);
     try {
-      const snap = await get(ref(database, `users/${uid}`));
+      const snap = await Promise.race([
+        get(ref(database, `users/${uid}`)),
+        new Promise((_, reject) =>
+          setTimeout(() => reject(new Error("Quota check timeout")), 8000),
+        ),
+      ]);
       if (snap.exists()) {
         const data = snap.val();
         const free =
@@ -1033,6 +1049,10 @@ export default function CreateTest() {
   };
 
   const saveTest = (bypassReview = false, bypassMismatch = false) => {
+    if (isPublishingRef.current || isProcessingSave) {
+      return;
+    }
+
     if (!isOffline && isFetchingQuota) {
       showToast("⏳ Verifying account token balance, please wait...");
       return;
@@ -1216,9 +1236,11 @@ export default function CreateTest() {
   };
 
   const proceedWithSave = async (finalMarks) => {
+    if (isPublishingRef.current) return;
+    isPublishingRef.current = true;
     setIsProcessingSave(true);
-    const testId = Date.now().toString();
 
+    const testId = Date.now().toString();
     const generateCleanCode = () => {
       const chars = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789";
       let res = "";
@@ -1238,11 +1260,17 @@ export default function CreateTest() {
     const cleanedRules = {};
     for (const [k, v] of Object.entries(sectionRules || {})) {
       const lim = Number(v);
-      const ck = String(k || "").trim();
+      const ck = String(k || "")
+        .trim()
+        .replace(/[.#$[\]/]/g, "_");
       if (ck && Number.isFinite(lim) && lim > 0) cleanedRules[ck] = lim;
     }
 
+    const cleanPassingMode = passingMode || "none";
+    const parsedPassingNum =
+      cleanPassingMode === "none" ? null : Number(passingValue);
     const testCode = generateCleanCode();
+
     const testMetadata = {
       id: testId,
       code: testCode,
@@ -1258,7 +1286,7 @@ export default function CreateTest() {
       scoreVis,
       passingMode: cleanPassingMode,
       passingValue:
-        cleanPassingMode === "none"
+        cleanPassingMode === "none" || !Number.isFinite(parsedPassingNum)
           ? null
           : Number(parsedPassingNum.toFixed(2)),
       resultPublishTime: resultVis === "scheduled" ? resultPublishTime : null,
@@ -1281,6 +1309,61 @@ export default function CreateTest() {
       submissionCount: 0,
     };
 
+    const resolveTokenBounded = async (user, forceRefresh = false) => {
+      let timerId = null;
+      try {
+        return await Promise.race([
+          getIdToken(user, forceRefresh),
+          new Promise((_, reject) => {
+            timerId = setTimeout(
+              () => reject(new Error("Authentication check timed out. Check your internet and try again.")),
+              6000,
+            );
+          }),
+        ]);
+      } finally {
+        clearTimeout(timerId);
+      }
+    };
+
+    const postCreateWithTimeout = async (payloadJson, authToken) => {
+      const controller = new AbortController();
+      publishAbortRef.current = controller;
+      const timerId = setTimeout(() => {
+        try {
+          controller.abort();
+        } catch {
+          /* ignore */
+        }
+      }, 25000);
+
+      try {
+        return await fetch("/api/tests/create", {
+          method: "POST",
+          headers: {
+            "Content-Type": "application/json",
+            Authorization: `Bearer ${authToken}`,
+          },
+          body: payloadJson,
+          signal: controller.signal,
+        });
+      } catch (fetchErr) {
+        if (fetchErr?.name === "AbortError") {
+          throw new Error(
+            "Publishing timed out (25s). Please check your network connection and try again.",
+          );
+        }
+        throw new Error(
+          "Network error while publishing. Please check your connection and retry.",
+        );
+      } finally {
+        clearTimeout(timerId);
+        if (publishAbortRef.current === controller) {
+          publishAbortRef.current = null;
+        }
+      }
+    };
+
     try {
       if (isOffline) {
         saveOfflineTestSafe({
@@ -1289,33 +1372,61 @@ export default function CreateTest() {
           submissions: [],
         });
       } else {
-        const activeUser = auth.currentUser;
-        if (!activeUser) throw new Error("Not logged in");
-        const token = await getIdToken(activeUser, true);
+        if (typeof navigator !== "undefined" && navigator.onLine === false) {
+          throw new Error(
+            "You appear to be offline. Connect to the internet or switch to Local Offline Mode.",
+          );
+        }
 
-        const response = await fetch("/api/tests/create", {
-          method: "POST",
-          headers: {
-            "Content-Type": "application/json",
-            Authorization: `Bearer ${token}`,
-          },
-          body: JSON.stringify({
-            testId,
-            testMetadata,
-            testQuestions: qList,
-          }),
+        const activeUser = auth.currentUser;
+        if (!activeUser) {
+          throw new Error("Session expired or not signed in. Please refresh and log in again.");
+        }
+
+        const payloadJson = JSON.stringify({
+          testId,
+          testMetadata,
+          testQuestions: qList,
         });
 
-        const data = await response.json();
+        // Serverless hosts reject bodies above ~4.5MB with HTML 413 pages
+        if (payloadJson.length > 4200000) {
+          throw new Error(
+            "Exam payload is too large (>4.2MB) to upload in one request. Reduce heavy embedded images or split questions.",
+          );
+        }
+
+        let token = await resolveTokenBounded(activeUser, false);
+        let response = await postCreateWithTimeout(payloadJson, token);
+
+        if (response.status === 401 || response.status === 403) {
+          token = await resolveTokenBounded(activeUser, true);
+          response = await postCreateWithTimeout(payloadJson, token);
+        }
+
+        const rawText = await response.text();
+        let data = {};
+        try {
+          data = rawText ? JSON.parse(rawText) : {};
+        } catch {
+          data = {};
+        }
+
         if (!response.ok) {
           if (response.status === 402) {
             setPreFlightModalOpen(false);
             setMismatchModal(null);
             setLimitExceededModal(true);
-            setIsProcessingSave(false);
             return;
           }
-          throw new Error(data.error || "Failed to publish test.");
+          if (response.status === 413) {
+            throw new Error(
+              "Assessment payload exceeds upload size limit. Compress large images before publishing.",
+            );
+          }
+          throw new Error(
+            data.error || `Server returned HTTP ${response.status}. Failed to publish test.`,
+          );
         }
       }
 
@@ -1328,20 +1439,22 @@ export default function CreateTest() {
       latestCursorRef.current = null;
       clearTimeout(autoSaveTimerRef.current);
       clearTimeout(cursorSaveTimerRef.current);
-      await removeCreatorDraft(userIdent);
+
+      // Clear local draft markers synchronously & run IndexedDB cleanup non-blockingly so modal/loader never stalls
       if (typeof window !== "undefined") {
         try {
+          window.localStorage.removeItem(`exam_draft_creator_${userIdent}`);
           window.sessionStorage.removeItem("examitop_studio_active_session");
           writeRouteUiState(`create_studio::${userIdent}`, null);
         } catch {
-          // Ignore
+          // Ignore storage restrictions
         }
       }
+      removeCreatorDraft(userIdent).catch(() => {});
       setDraftSyncState("idle");
 
       setPreFlightModalOpen(false);
       setMismatchModal(null);
-      setIsProcessingSave(false);
       setSuccessModal({
         code: testCode,
         mode: isOffline ? "Local Device" : "Cloud",
@@ -1352,7 +1465,9 @@ export default function CreateTest() {
         duration: Number(duration),
         access,
       });
+
       if (!isOffline && currentUser?.uid) {
+        invalidateSwrKeys(currentUser.uid, ["examiner_tests", "create_quota"]);
         broadcastCacheInvalidation(
           currentUser.uid,
           ["examiner_tests", "create_quota"],
@@ -1374,8 +1489,14 @@ export default function CreateTest() {
     } catch (err) {
       console.error("Save Error:", err);
       setPreFlightModalOpen(false);
+      setSysAlert({
+        title: "Publish Error",
+        msg: err?.message || "Unexpected error while publishing assessment.",
+        type: "error",
+      });
+    } finally {
+      isPublishingRef.current = false;
       setIsProcessingSave(false);
-      setSysAlert({ title: "Publish Error", msg: err.message, type: "error" });
     }
   };
 

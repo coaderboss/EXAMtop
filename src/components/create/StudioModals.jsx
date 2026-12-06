@@ -2,6 +2,7 @@
 "use client";
 
 import { useEffect, useRef, useState } from "react";
+import { copyTextSafe } from "../../lib/examinerDashboard";
 
 export default function StudioModals({
   successModal,
@@ -60,10 +61,8 @@ export default function StudioModals({
     return () => clearTimeout(copyTimerRef.current);
   }, []);
 
-  const handleCopyText = (text, key, toastLabel) => {
-    if (typeof navigator !== "undefined" && navigator.clipboard) {
-      navigator.clipboard.writeText(text).catch(() => {});
-    }
+  const handleCopyText = async (text, key, toastLabel) => {
+    await copyTextSafe(text);
     setCopiedKey(key);
     clearTimeout(copyTimerRef.current);
     copyTimerRef.current = setTimeout(() => setCopiedKey(null), 2000);

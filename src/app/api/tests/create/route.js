@@ -24,12 +24,12 @@ export async function POST(req) {
     const idToken = authHeader.split("Bearer ")[1];
 
     // THE FIX: Catch uninitialized Admin SDK before it crashes
-    if (!adminAuth) {
+    if (!adminAuth || !adminDb) {
       console.error(
-        "Firebase Admin Auth is uninitialized. Check Vercel environment variables.",
+        "Firebase Admin SDK is uninitialized. Check environment variables.",
       );
       return NextResponse.json(
-        { error: "Server authentication service unavailable" },
+        { error: "Server authentication or database service unavailable" },
         { status: 500 },
       );
     }
@@ -60,7 +60,15 @@ export async function POST(req) {
       );
     }
 
-    const body = await req.json();
+    let body;
+    try {
+      body = await req.json();
+    } catch {
+      return NextResponse.json(
+        { error: "Malformed request payload. Please retry publishing." },
+        { status: 400 },
+      );
+    }
     const { testId, testMetadata, testQuestions } = body || {};
 
     if (!testId || !testMetadata || !Array.isArray(testQuestions)) {
@@ -212,11 +220,47 @@ export async function POST(req) {
     testMetadata.creatorUid = uid;
     testMetadata.isLocal = false;
 
+    // Sanitize sectionRules keys against Firebase RTDB forbidden chars (., #, $, [, ], /)
+    if (
+      testMetadata.sectionRules &&
+      typeof testMetadata.sectionRules === "object" &&
+      !Array.isArray(testMetadata.sectionRules)
+    ) {
+      const sanitizedRules = {};
+      for (const [secKey, secVal] of Object.entries(testMetadata.sectionRules)) {
+        const cleanSecKey = String(secKey || "")
+          .trim()
+          .replace(/[.#$[\]/]/g, "_");
+        const cleanLimit = Number(secVal);
+        if (cleanSecKey && Number.isFinite(cleanLimit) && cleanLimit > 0) {
+          sanitizedRules[cleanSecKey] = cleanLimit;
+        }
+      }
+      testMetadata.sectionRules = sanitizedRules;
+    } else {
+      testMetadata.sectionRules = {};
+    }
+
+    // Recursively strip undefined fields so Firebase RTDB update() never throws
+    const stripUndefinedDeep = (val) => {
+      if (val === undefined) return null;
+      if (val === null || typeof val !== "object") return val;
+      if (Array.isArray(val)) return val.map(stripUndefinedDeep);
+      const out = {};
+      for (const [k, v] of Object.entries(val)) {
+        if (v !== undefined) out[k] = stripUndefinedDeep(v);
+      }
+      return out;
+    };
+
+    const safeMetadata = stripUndefinedDeep(testMetadata);
+    const safeQuestions = stripUndefinedDeep(testQuestions);
+
     // 3. ATOMIC EXAM PERSISTENCE (WITH ROLLBACK REVERSAL ON DATABASE FAILURE)
     try {
       const dbUpdates = {};
-      dbUpdates[`tests_metadata/${testId}`] = testMetadata;
-      dbUpdates[`test_questions/${testId}`] = { questions: testQuestions };
+      dbUpdates[`tests_metadata/${testId}`] = safeMetadata;
+      dbUpdates[`test_questions/${testId}`] = { questions: safeQuestions };
       await adminDb.ref().update(dbUpdates);
     } catch (dbErr) {
       // Rollback quota deduction if exam data write fails
