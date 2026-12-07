@@ -26,6 +26,7 @@ export function AdminRadarTab({
   refreshNonce = 0,
   onToggleRadar,
   onDisconnectEducatorFollower,
+  onResolveDisconnectRequest,
   onDisconnectSession,
   onRefresh,
 }) {
@@ -40,7 +41,61 @@ export function AdminRadarTab({
     tests: [],
   });
 
+  const [disconnectReqs, setDisconnectReqs] = useState([]);
+  const [reqsLoading, setReqsLoading] = useState(true);
+  const [reqsFilter, setReqsFilter] = useState("pending");
+  const [noteInputs, setNoteInputs] = useState({});
+
   const abortRef = useRef(null);
+  const reqAbortRef = useRef(null);
+
+  const loadDisconnectRequests = useCallback(async () => {
+    reqAbortRef.current?.abort();
+    const controller = new AbortController();
+    reqAbortRef.current = controller;
+    setReqsLoading(true);
+    try {
+      const { res, data } = await authFetchJson(
+        "/api/admin/radar/disconnect-requests",
+        { action: "list" },
+        { signal: controller.signal }
+      );
+      if (res.ok && data?.success) {
+        setDisconnectReqs(Array.isArray(data.requests) ? data.requests : []);
+      }
+    } catch (err) {
+      if (err?.name !== "AbortError") {
+        console.warn("Failed to load disconnect requests:", err);
+      }
+    } finally {
+      if (reqAbortRef.current === controller) {
+        setReqsLoading(false);
+      }
+    }
+  }, []);
+
+  useEffect(() => {
+    let cancelled = false;
+    Promise.resolve().then(() => {
+      if (!cancelled) loadDisconnectRequests();
+    });
+    return () => {
+      cancelled = true;
+      reqAbortRef.current?.abort();
+    };
+  }, [refreshNonce, loadDisconnectRequests]);
+
+  const pendingReqsCount = useMemo(
+    () => disconnectReqs.filter((r) => r.status === "pending").length,
+    [disconnectReqs]
+  );
+
+  const visibleDisconnectReqs = useMemo(() => {
+    if (reqsFilter === "pending") {
+      return disconnectReqs.filter((r) => r.status === "pending");
+    }
+    return disconnectReqs;
+  }, [disconnectReqs, reqsFilter]);
 
   const quickExaminers = useMemo(() => {
     return [...(examinersSummary || [])]
@@ -109,6 +164,206 @@ export function AdminRadarTab({
 
   return (
     <div className="space-y-5">
+      {/* 0. Pending Student Disconnect Approval Queue */}
+      <div className="bg-white border border-slate-200 rounded-2xl p-5 shadow-sm space-y-4">
+        <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+          <div className="flex items-center gap-2.5">
+            <div className="w-9 h-9 rounded-xl bg-amber-50 text-amber-700 border border-amber-200 flex items-center justify-center shrink-0">
+              <UserMinus className="w-4 h-4" />
+            </div>
+            <div>
+              <div className="flex items-center gap-2 flex-wrap">
+                <h2 className="text-sm font-extrabold text-slate-900 m-0">
+                  Student Disconnect Requests
+                </h2>
+                {pendingReqsCount > 0 && (
+                  <span className="px-2 py-0.5 rounded-full text-[10px] font-extrabold bg-amber-100 text-amber-800 border border-amber-200">
+                    {pendingReqsCount} Pending Approval
+                  </span>
+                )}
+              </div>
+              <p className="text-xs text-slate-500 m-0">
+                Students cannot self-disconnect from educators. Review, approve, or decline student requests below.
+              </p>
+            </div>
+          </div>
+
+          <div className="flex items-center gap-1.5 bg-slate-100 p-1 rounded-xl text-[11px] font-bold self-start sm:self-auto">
+            <button
+              type="button"
+              onClick={() => setReqsFilter("pending")}
+              className={`px-3 py-1.5 rounded-lg transition-all cursor-pointer ${
+                reqsFilter === "pending"
+                  ? "bg-white text-slate-900 shadow-sm"
+                  : "text-slate-600 hover:text-slate-900"
+              }`}
+            >
+              Pending ({pendingReqsCount})
+            </button>
+            <button
+              type="button"
+              onClick={() => setReqsFilter("all")}
+              className={`px-3 py-1.5 rounded-lg transition-all cursor-pointer ${
+                reqsFilter === "all"
+                  ? "bg-white text-slate-900 shadow-sm"
+                  : "text-slate-600 hover:text-slate-900"
+              }`}
+            >
+              All ({disconnectReqs.length})
+            </button>
+          </div>
+        </div>
+
+        {reqsLoading ? (
+          <div className="space-y-2">
+            {[1, 2].map((n) => (
+              <div key={n} className="h-16 bg-slate-100 rounded-xl animate-pulse"></div>
+            ))}
+          </div>
+        ) : visibleDisconnectReqs.length === 0 ? (
+          <div className="p-5 rounded-xl bg-slate-50 border border-dashed border-slate-200 text-center">
+            <p className="text-xs font-semibold text-slate-500 m-0">
+              {reqsFilter === "pending"
+                ? "No pending student disconnect requests right now."
+                : "No disconnection requests recorded yet."}
+            </p>
+          </div>
+        ) : (
+          <div className="space-y-2.5 max-h-96 overflow-y-auto pr-1">
+            {visibleDisconnectReqs.map((reqItem) => {
+              const isPending = reqItem.status === "pending";
+              const isApproved = reqItem.status === "approved";
+              const ts = parseTimestampSafe(reqItem.requestedAt);
+              const whenStr = ts ? new Date(ts).toLocaleString("en-IN") : "";
+
+              return (
+                <div
+                  key={reqItem.id}
+                  className={`p-3.5 rounded-xl border space-y-2.5 ${
+                    isPending
+                      ? "bg-amber-50/50 border-amber-200"
+                      : isApproved
+                      ? "bg-emerald-50/40 border-emerald-200"
+                      : "bg-slate-50 border-slate-200"
+                  }`}
+                >
+                  <div className="flex flex-col md:flex-row md:items-center justify-between gap-2.5">
+                    <div className="min-w-0 space-y-1">
+                      <div className="flex items-center gap-2 flex-wrap">
+                        <span className="text-xs font-extrabold text-slate-900">
+                          {reqItem.studentName || "Student"}
+                        </span>
+                        {reqItem.studentRoll && (
+                          <span className="px-1.5 py-0.5 rounded bg-white border border-slate-200 text-[10px] font-mono font-bold text-slate-700">
+                            Roll: {reqItem.studentRoll}
+                          </span>
+                        )}
+                        <span className="text-[11px] font-mono text-slate-500">
+                          {reqItem.studentEmail}
+                        </span>
+                      </div>
+
+                      <div className="text-xs text-slate-700 flex items-center gap-1.5 flex-wrap">
+                        <span className="text-slate-500">Target Educator:</span>
+                        <strong className="text-[#185FA5]">
+                          {reqItem.educatorName || reqItem.educatorUid}
+                        </strong>
+                        {reqItem.educatorCode && (
+                          <span className="font-mono text-[10px] px-1.5 py-0.5 rounded bg-blue-50 text-[#185FA5] border border-blue-200">
+                            {reqItem.educatorCode}
+                          </span>
+                        )}
+                        {whenStr && (
+                          <span className="text-[10px] text-slate-400">
+                            · {whenStr}
+                          </span>
+                        )}
+                      </div>
+
+                      {reqItem.reason && (
+                        <p className="text-[11px] text-slate-600 m-0 bg-white/80 px-2.5 py-1.5 rounded-lg border border-slate-200/70">
+                          <strong className="text-slate-700">Student Note:</strong>{" "}
+                          {reqItem.reason}
+                        </p>
+                      )}
+                    </div>
+
+                    <span
+                      className={`px-2.5 py-1 rounded-full text-[10px] font-extrabold uppercase tracking-wider self-start shrink-0 border ${
+                        isPending
+                          ? "bg-amber-100 text-amber-800 border-amber-300"
+                          : isApproved
+                          ? "bg-emerald-100 text-emerald-800 border-emerald-300"
+                          : "bg-rose-100 text-rose-800 border-rose-300"
+                      }`}
+                    >
+                      {reqItem.status || "pending"}
+                    </span>
+                  </div>
+
+                  {isPending ? (
+                    <div className="flex flex-col sm:flex-row items-stretch sm:items-center gap-2 pt-2 border-t border-amber-200/70">
+                      <input
+                        type="text"
+                        maxLength={240}
+                        value={noteInputs[reqItem.id] || ""}
+                        onChange={(e) =>
+                          setNoteInputs((prev) => ({
+                            ...prev,
+                            [reqItem.id]: e.target.value,
+                          }))
+                        }
+                        placeholder="Optional admin clarification note..."
+                        className="flex-1 px-3 py-1.5 rounded-lg border border-slate-200 bg-white text-xs text-slate-800 outline-none focus:border-[#185FA5]"
+                      />
+                      <div className="flex items-center gap-2 shrink-0">
+                        <button
+                          type="button"
+                          disabled={busyAction}
+                          onClick={() =>
+                            onResolveDisconnectRequest?.(
+                              reqItem,
+                              "approve",
+                              noteInputs[reqItem.id] || ""
+                            )
+                          }
+                          className="flex-1 sm:flex-initial inline-flex items-center justify-center gap-1 px-3 py-1.5 rounded-lg text-xs font-bold bg-emerald-600 hover:bg-emerald-700 text-white disabled:opacity-50 cursor-pointer"
+                        >
+                          <CheckCircle2 className="w-3.5 h-3.5" />
+                          Approve Disconnect
+                        </button>
+                        <button
+                          type="button"
+                          disabled={busyAction}
+                          onClick={() =>
+                            onResolveDisconnectRequest?.(
+                              reqItem,
+                              "reject",
+                              noteInputs[reqItem.id] || ""
+                            )
+                          }
+                          className="flex-1 sm:flex-initial inline-flex items-center justify-center gap-1 px-3 py-1.5 rounded-lg text-xs font-bold bg-white hover:bg-rose-50 text-rose-700 border border-rose-200 disabled:opacity-50 cursor-pointer"
+                        >
+                          <Ban className="w-3.5 h-3.5" />
+                          Decline
+                        </button>
+                      </div>
+                    </div>
+                  ) : (
+                    reqItem.adminNote && (
+                      <p className="text-[11px] text-slate-600 m-0 pt-1.5 border-t border-slate-200/70">
+                        <strong>Admin Resolution ({reqItem.resolvedByEmail || "Admin"}):</strong>{" "}
+                        {reqItem.adminNote}
+                      </p>
+                    )
+                  )}
+                </div>
+              );
+            })}
+          </div>
+        )}
+      </div>
+
       {/* 1. Target Educator Search & Radar Ops */}
       <div className="bg-white border border-slate-200 rounded-2xl p-5 shadow-sm space-y-4">
         <div className="flex flex-wrap items-center justify-between gap-3">

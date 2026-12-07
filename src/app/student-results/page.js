@@ -82,6 +82,7 @@ export default function StudentResults() {
   const historyRef = useRef(myHistory);
   const uiHydratedRef = useRef(false);
   const pendingRestoreKeyRef = useRef(null);
+  const pendingDeepLinkTestIdRef = useRef(null);
 
   useEffect(() => {
     historyRef.current = myHistory;
@@ -342,6 +343,13 @@ export default function StudentResults() {
     let isCancelled = false;
     Promise.resolve().then(() => {
       if (isCancelled) return;
+      const urlTestId =
+        typeof window !== "undefined"
+          ? new URLSearchParams(window.location.search).get("testId")
+          : null;
+      if (urlTestId && urlTestId.trim()) {
+        pendingDeepLinkTestIdRef.current = urlTestId.trim();
+      }
       const savedUi = readRouteUiState(`student_results::${uid}`);
       if (savedUi) {
         if (typeof savedUi.searchQuery === "string") setSearchQuery(savedUi.searchQuery);
@@ -349,7 +357,9 @@ export default function StudentResults() {
         if (savedUi.selectedSubject) setSelectedSubject(savedUi.selectedSubject);
         if (savedUi.sortBy) setSortBy(savedUi.sortBy);
         if (savedUi.openCardKey !== undefined) setOpenCardKey(savedUi.openCardKey);
-        if (savedUi.openResultKey) pendingRestoreKeyRef.current = savedUi.openResultKey;
+        if (!pendingDeepLinkTestIdRef.current && savedUi.openResultKey) {
+          pendingRestoreKeyRef.current = savedUi.openResultKey;
+        }
         if (savedUi.filter) setFilter(savedUi.filter);
         if (savedUi.sectionFilter) setSectionFilter(savedUi.sectionFilter);
         if (Number.isFinite(savedUi.scrollY) && savedUi.scrollY > 0 && !savedUi.openResultKey) {
@@ -645,17 +655,43 @@ export default function StudentResults() {
     }
   };
 
-  // Auto-restore open report after F5 reload if previously viewing View 2
+  // Auto-open deep-linked ?testId=... report or restore open report after F5 reload
   useEffect(() => {
+    if (selectedResult || myHistory.length === 0) return;
+
+    const deepLinkTestId = pendingDeepLinkTestIdRef.current;
+    if (deepLinkTestId) {
+      const dlMatch = myHistory.find(
+        (h) =>
+          String(h?.test?.id) === String(deepLinkTestId) ||
+          String(h?.test?.dbKey) === String(deepLinkTestId),
+      );
+      if (dlMatch) {
+        pendingDeepLinkTestIdRef.current = null;
+        pendingRestoreKeyRef.current = null;
+        if (typeof window !== "undefined") {
+          window.history.replaceState(null, "", "/student-results");
+        }
+        if (isExamResultVisible(dlMatch.test, dlMatch.sub, Date.now())) {
+          queueMicrotask(() => handleOpenReport(dlMatch, getHistoryItemKey(dlMatch)));
+        }
+        return;
+      }
+      if (!fetchingResults) {
+        pendingDeepLinkTestIdRef.current = null;
+      }
+      return;
+    }
+
     const targetKey = pendingRestoreKeyRef.current;
-    if (!targetKey || selectedResult || myHistory.length === 0) return;
+    if (!targetKey) return;
     const match = myHistory.find((h) => getHistoryItemKey(h) === targetKey);
     pendingRestoreKeyRef.current = null;
     if (match && isExamResultVisible(match.test, match.sub, Date.now())) {
       handleOpenReport(match, targetKey);
     }
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [myHistory, selectedResult]);
+  }, [myHistory, selectedResult, fetchingResults]);
 
   //  PREMIUM EXAMITOP CERTIFICATE GENERATOR (XSS-Escaped, Cutoff & scoreVis Aware)
   const generateCertificate = () => {

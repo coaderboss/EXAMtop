@@ -29,8 +29,18 @@ export async function POST(req) {
 
     const body = await req.json().catch(() => ({}));
     const educatorUid = String(body?.educatorUid || "").trim();
-    const action = body?.action === "unfollow" ? "unfollow" : "follow";
-    const callerUid = authCheck.callerUid;
+    if (body?.action === "unfollow") {
+      return NextResponse.json(
+        {
+          success: false,
+          message:
+            "Self-disconnect is disabled. Please submit a disconnection request for administrator approval.",
+        },
+        { status: 403 }
+      );
+    }
+    const action = "follow";
+    const callerUid = authCheck.callerUid || authCheck.uid;
 
     if (!isValidFirebaseKey(educatorUid) || !isValidFirebaseKey(callerUid)) {
       return NextResponse.json(

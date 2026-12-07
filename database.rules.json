@@ -42,9 +42,9 @@
     },
     "users": {
       ".indexOn": ["role", "examinerId"],
-      ".read": "(auth != null && root.child('users').child(auth.uid).child('role').val() === 'admin') || (auth != null && query.orderByChild === 'role' && query.equalTo === 'examiner')",
+      ".read": "auth != null && root.child('users').child(auth.uid).child('role').val() === 'admin'",
       "$uid": {
-        ".read": "(auth != null && $uid === auth.uid) || (auth != null && root.child('users').child(auth.uid).child('role').val() === 'admin') || (auth != null && data.child('role').val() === 'examiner')",
+        ".read": "(auth != null && $uid === auth.uid) || (auth != null && root.child('users').child(auth.uid).child('role').val() === 'admin')",
         ".write": "auth != null && ($uid === auth.uid || root.child('users').child(auth.uid).child('role').val() === 'admin') && (root.child('users').child(auth.uid).child('role').val() === 'admin' || (data.exists() && data.child('isBlocked').val() !== true && (!newData.hasChild('role') || newData.child('role').val() === data.child('role').val()) && (!data.hasChild('uid') || newData.child('uid').val() === data.child('uid').val()) && (!data.hasChild('email') || newData.child('email').val() === data.child('email').val()) && (!(data.child('profileLocked').val() === true) || (newData.child('profileLocked').val() === true && (!data.hasChild('legalName') || newData.child('legalName').val() === data.child('legalName').val()) && (!data.hasChild('examinerId') || newData.child('examinerId').val() === data.child('examinerId').val()))) && (!newData.hasChild('rollNo') || (newData.child('rollNo').isString() && newData.child('rollNo').val().length <= 40)) && (!newData.hasChild('college') || (newData.child('college').isString() && newData.child('college').val().length <= 120)) && (!newData.hasChild('phone') || (newData.child('phone').isString() && newData.child('phone').val().length <= 24)) && (!newData.hasChild('isBlocked') || newData.child('isBlocked').val() === data.child('isBlocked').val()) && (!newData.hasChild('is_unlimited') || newData.child('is_unlimited').val() === false || newData.child('is_unlimited').val() === data.child('is_unlimited').val()) && (!newData.hasChild('plan') || newData.child('plan').val() === 'free' || newData.child('plan').val() === data.child('plan').val()) && (!newData.hasChild('premium_tokens') || newData.child('premium_tokens').val() === data.child('premium_tokens').val()) && (!newData.hasChild('free_tokens') || newData.child('free_tokens').val() === data.child('free_tokens').val()) && (!newData.hasChild('available_quota') || newData.child('available_quota').val() === data.child('available_quota').val())))"
       }
     },
@@ -72,6 +72,14 @@
     "platform_stats": {
       ".read": true,
       ".write": "auth != null && root.child('users').child(auth.uid).child('role').val() === 'admin'"
+    },
+    "disconnect_requests": {
+      ".indexOn": ["status", "studentUid", "educatorUid"],
+      ".read": "auth != null && (root.child('users').child(auth.uid).child('role').val() === 'admin' || (query.orderByChild === 'studentUid' && query.equalTo === auth.uid))",
+      "$reqId": {
+        ".read": "auth != null && (root.child('users').child(auth.uid).child('role').val() === 'admin' || data.child('studentUid').val() === auth.uid)",
+        ".write": false
+      }
     }
   }
 }

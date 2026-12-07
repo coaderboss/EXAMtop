@@ -151,6 +151,7 @@ export function AdminTabRail({
   vaultCounts = { all: 0, trash: 0 },
   auditCount,
   txnsCount = 0,
+  pendingDisconnectCount = 0,
 }) {
   return (
     <nav
@@ -176,9 +177,14 @@ export function AdminTabRail({
             if (vaultCounts.trash > 0) {
               badgeStyle = "bg-amber-50 text-amber-700 border border-amber-200";
             }
-          } else if (tab.id === "radar" && telemetry.activeRadarTests > 0) {
-            badge = telemetry.activeRadarTests;
-            badgeStyle = "bg-emerald-50 text-emerald-700 border border-emerald-200";
+          } else if (tab.id === "radar") {
+            if (pendingDisconnectCount > 0) {
+              badge = `${pendingDisconnectCount} Req`;
+              badgeStyle = "bg-amber-50 text-amber-700 border border-amber-200";
+            } else if (telemetry.activeRadarTests > 0) {
+              badge = telemetry.activeRadarTests;
+              badgeStyle = "bg-emerald-50 text-emerald-700 border border-emerald-200";
+            }
           } else if (tab.id === "errors" && telemetry.unresolvedErrors > 0) {
             badge = telemetry.unresolvedErrors;
             badgeStyle = "bg-rose-50 text-rose-700 border border-rose-200";

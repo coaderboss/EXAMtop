@@ -95,6 +95,7 @@ export default function AdminDashboardPage() {
   const [liveRooms, setLiveRooms] = useState([]);
   const [systemErrors, setSystemErrors] = useState([]);
   const [auditLogs, setAuditLogs] = useState([]);
+  const [pendingDisconnectCount, setPendingDisconnectCount] = useState(0);
   const [announcement, setAnnouncement] = useState({
     message: "",
     active: false,
@@ -195,6 +196,10 @@ export default function AdminDashboardPage() {
           ? data.systemErrors
           : [];
         const nextAudit = Array.isArray(data.auditLogs) ? data.auditLogs : [];
+        const nextPendingDisc = Math.max(
+          0,
+          Number(data.pendingDisconnectCount) || 0
+        );
         const nextAnnouncement = data.announcement || {
           message: "",
           active: false,
@@ -209,6 +214,7 @@ export default function AdminDashboardPage() {
         setLiveRooms(nextLiveRooms);
         setSystemErrors(nextErrors);
         setAuditLogs(nextAudit);
+        setPendingDisconnectCount(nextPendingDisc);
         setAnnouncement(nextAnnouncement);
 
         const now = Date.now();
@@ -227,6 +233,7 @@ export default function AdminDashboardPage() {
               liveRooms: nextLiveRooms,
               systemErrors: nextErrors.slice(0, 100),
               auditLogs: nextAudit.slice(0, 80),
+              pendingDisconnectCount: nextPendingDisc,
               announcement: nextAnnouncement,
               syncedAt: now,
             },
@@ -278,6 +285,9 @@ export default function AdminDashboardPage() {
           Array.isArray(cached.systemErrors) ? cached.systemErrors : []
         );
         setAuditLogs(Array.isArray(cached.auditLogs) ? cached.auditLogs : []);
+        if (typeof cached.pendingDisconnectCount === "number") {
+          setPendingDisconnectCount(cached.pendingDisconnectCount);
+        }
         if (cached.announcement) setAnnouncement(cached.announcement);
         if (cached.syncedAt) setLastSyncedAt(cached.syncedAt);
         setLoading(false);
@@ -476,6 +486,22 @@ export default function AdminDashboardPage() {
     );
   };
 
+  const handleResolveDisconnectRequest = async (reqItem, action, adminNote = "") => {
+    const label =
+      action === "approve"
+        ? `Approved disconnect for ${reqItem.studentName} from ${reqItem.educatorName}.`
+        : `Declined disconnect request from ${reqItem.studentName}.`;
+    await runAdminMutation(
+      "/api/admin/radar/disconnect-requests",
+      {
+        action,
+        requestId: reqItem.id,
+        adminNote,
+      },
+      label
+    );
+  };
+
   const handleCopyText = async (value, label = "Value") => {
     if (!value || typeof navigator === "undefined" || !navigator.clipboard) return;
     try {
@@ -599,6 +625,7 @@ export default function AdminDashboardPage() {
         vaultCounts={vaultCounts}
         auditCount={auditLogs.length}
         txnsCount={transactions.length}
+        pendingDisconnectCount={pendingDisconnectCount}
       />
 
       {activeTab === "pulse" && (
@@ -692,6 +719,7 @@ export default function AdminDashboardPage() {
           refreshNonce={refreshNonce}
           onToggleRadar={handleToggleRadar}
           onDisconnectEducatorFollower={handleDisconnectEducatorFollower}
+          onResolveDisconnectRequest={handleResolveDisconnectRequest}
           onDisconnectSession={handleDisconnectSession}
           onRefresh={triggerManualSync}
         />
