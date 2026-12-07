@@ -1,29 +1,30 @@
 import { NextResponse } from "next/server";
-import { adminAuth } from "../../../lib/firebaseAdmin"; // Ensure admin Auth is imported
+import { verifyCaller } from "../../../lib/authGuard";
+import { SlidingWindowRateLimiter } from "../../../lib/authBootstrapEngine";
 
 export const dynamic = 'force-dynamic';
 
+const geminiRateLimiter = new SlidingWindowRateLimiter({ maxKeys: 2048 });
+
 export async function POST(req) {
   try {
-    // 🛡️ SECURITY LAYER 1: Strictly Require Firebase Auth Token
-    const authHeader = req.headers.get("authorization");
-    if (!authHeader || !authHeader.startsWith("Bearer ")) {
-      console.warn("🚨 Blocked unauthorized AI request.");
+    // 🛡️ SECURITY LAYER 1 & 2: Verify Token + Revocation + Email Verification + Block Status
+    const authCheck = await verifyCaller(req);
+    if (!authCheck.authorized) {
       return NextResponse.json(
-        { error: "Unauthorized access blocked" },
-        { status: 401 },
+        { error: authCheck.message || "Unauthorized access blocked" },
+        { status: authCheck.status || 401 },
       );
     }
 
-    const idToken = authHeader.split("Bearer ")[1];
-    try {
-      // 🛡️ SECURITY LAYER 2: Verify Token Cryptographically
-      await adminAuth.verifyIdToken(idToken);
-    } catch (authError) {
-      console.error("Token verification failed:", authError);
+    const rateRes = geminiRateLimiter.consume(`ai:${authCheck.callerUid}`, {
+      maxRequests: 25,
+      windowMs: 60_000,
+    });
+    if (!rateRes.allowed) {
       return NextResponse.json(
-        { error: "Invalid or expired token" },
-        { status: 403 },
+        { error: `AI generation rate limit reached. Retry in ${rateRes.retryAfterSec}s.` },
+        { status: 429, headers: { "Retry-After": String(rateRes.retryAfterSec) } },
       );
     }
 

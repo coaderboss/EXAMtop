@@ -13,10 +13,11 @@ import {
   sendPasswordResetEmail,
   verifyPasswordResetCode,
   confirmPasswordReset,
+  signInAnonymously,
   updateProfile,
 } from 'firebase/auth';
 import { evaluatePasswordPolicy } from '../lib/passwordPolicy';
-import { ref, get, set } from 'firebase/database';
+import { ref, get } from 'firebase/database';
 import { useRouter } from 'next/navigation';
 import {
   AUTH_SNAPSHOT_KEY,
@@ -36,24 +37,6 @@ const AuthContext = createContext();
 
 export const useAuth = () => useContext(AuthContext);
 
-const EXAMINER_ALPHABET = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789';
-
-function createBrowserExaminerCode() {
-  if (typeof window !== 'undefined' && window.crypto?.getRandomValues) {
-    const bytes = new Uint8Array(4);
-    window.crypto.getRandomValues(bytes);
-    return (
-      'EXT-' +
-      Array.from(bytes, (b) => EXAMINER_ALPHABET[b % EXAMINER_ALPHABET.length]).join('')
-    );
-  }
-  let code = '';
-  for (let i = 0; i < 4; i++) {
-    code += EXAMINER_ALPHABET[Math.floor(Math.random() * EXAMINER_ALPHABET.length)];
-  }
-  return 'EXT-' + code;
-}
-
 function mapAuthErrorMessage(error) {
   const code = error?.code || '';
   if (code === 'auth/invalid-credential' || code === 'auth/wrong-password' || code === 'auth/user-not-found') {
@@ -69,7 +52,19 @@ function mapAuthErrorMessage(error) {
     return 'An account with this email already exists. Please log in instead.';
   }
   if (code === 'auth/weak-password') {
-    return 'Password is too weak. Use at least 8 characters with letters and numbers.';
+    return 'Password is too weak. Use 8–25 characters with uppercase, lowercase, number, and symbol.';
+  }
+  if (code === 'auth/expired-action-code') {
+    return 'This reset link has expired. Please request a fresh password reset email.';
+  }
+  if (code === 'auth/invalid-action-code') {
+    return 'This reset link is invalid or has already been used.';
+  }
+  if (code === 'auth/requires-recent-login') {
+    return 'For security reasons, please sign out and log back in before performing this action.';
+  }
+  if (code === 'auth/account-exists-with-different-credential') {
+    return 'An account already exists with this email under another sign-in method.';
   }
   if (code === 'auth/network-request-failed') {
     return 'Network error. Please check your internet connection.';
@@ -220,6 +215,9 @@ export const AuthProvider = ({ children }) => {
                   hardRejected: true,
                 };
               }
+              if (userData.role === 'admin') {
+                return { success: false, error: 'Live admin verification required.' };
+              }
               const safeUser = buildSafeUser(firebaseUser, userData);
               setActiveCacheUid(firebaseUser.uid);
               saveAuthSnapshot(safeUser);
@@ -232,7 +230,11 @@ export const AuthProvider = ({ children }) => {
           }
 
           const cachedSameUser = readAuthSnapshot();
-          if (cachedSameUser && cachedSameUser.uid === firebaseUser.uid) {
+          if (
+            cachedSameUser &&
+            cachedSameUser.uid === firebaseUser.uid &&
+            cachedSameUser.role !== 'admin'
+          ) {
             setActiveCacheUid(firebaseUser.uid);
             setUserRole(cachedSameUser.role);
             setCurrentUser(cachedSameUser);
@@ -529,41 +531,29 @@ export const AuthProvider = ({ children }) => {
         await updateProfile(user, { displayName: cleanName }).catch(() => {});
       }
 
-      await sendEmailVerification(user);
-
-      // Exact single-key blacklist check + initial locked profile (collision-safe ID verified on first login)
-      const safeEmailKey = cleanEmail.replace(/\./g, ',');
-      let hasClaimedBefore = false;
-      try {
-        const emailCheckSnap = await get(ref(database, `claimed_free_tokens/${safeEmailKey}`));
-        hasClaimedBefore = emailCheckSnap.exists();
-      } catch {
-        hasClaimedBefore = false;
-      }
-
-      const initialQuota = hasClaimedBefore ? 0 : 3;
-      const profileRecord = {
-        name: cleanName,
-        legalName: cleanName,
-        email: cleanEmail,
-        uid: user.uid,
-        role: safeRole,
+      // Server-authoritative provisioning: canonical Gmail alias blacklist + collision-checked EXT-XXXX
+      const regRes = await bootstrapServerProfile(user, {
+        action: 'register_profile',
+        forceRefreshToken: true,
+        intendedRole: safeRole,
+        displayName: cleanName,
         college: cleanCollege,
-        rollNo: safeRole === 'student' ? cleanRoll || 'N/A' : cleanRoll,
-        profileLocked: true,
-        available_quota: initialQuota,
-        free_tokens: initialQuota,
-        premium_tokens: 0,
-        is_unlimited: false,
-        isBlocked: false,
-        createdAt: new Date().toISOString(),
-      };
+        rollNo: cleanRoll,
+        lockProfileImmediately: true,
+      });
 
-      if (safeRole === 'examiner') {
-        profileRecord.examinerId = createBrowserExaminerCode();
+      if (!regRes?.success) {
+        await user.delete().catch(() => {});
+        clearLocalAuthState();
+        await signOut(auth).catch(() => {});
+        return {
+          success: false,
+          error: regRes?.error || 'Registration rejected by server policy.',
+        };
       }
 
-      await set(ref(database, `users/${user.uid}`), profileRecord);
+      await sendEmailVerification(user);
+      clearLocalAuthState();
       await signOut(auth);
       return { success: true };
     } catch (error) {
@@ -681,17 +671,22 @@ export const AuthProvider = ({ children }) => {
     }
   };
 
-  const loginAsGuest = () => {
+  const loginAsGuest = async () => {
     clearLocalAuthState();
     broadcastAuthChange('AUTH_LOGOUT', null, 'guest_session');
-    setCurrentUser({
-      uid: 'guest_' + Date.now(),
-      displayName: 'Guest User',
-      email: 'guest@examitop.local',
-      profileLocked: true,
-    });
-    setUserRole('guest');
-    setTimeout(() => router.push('/student'), 300);
+    try {
+      await signInAnonymously(auth);
+      setTimeout(() => router.push('/student'), 250);
+    } catch {
+      setCurrentUser({
+        uid: 'guest_' + Date.now(),
+        displayName: 'Guest User',
+        email: 'guest@examitop.local',
+        profileLocked: true,
+      });
+      setUserRole('guest');
+      setTimeout(() => router.push('/student'), 250);
+    }
   };
 
   const logout = async () => {

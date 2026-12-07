@@ -3,6 +3,7 @@
  * Pure Admin Telemetry, Normalization, CSV & Filtering Engine
  * Shared by `/api/admin/*` routes, modular UI tabs, and automated verification.
  */
+import { evaluatePasswordPolicy } from "./passwordPolicy.js";
 
 const DAY_MS = 86_400_000;
 
@@ -661,11 +662,12 @@ export function parseUsersCsvSafe(csvText) {
       skippedRows.push({ line: lineNum, email, reason: "Duplicate email in batch." });
       continue;
     }
-    if (password.length < 6) {
+    const pwdEval = evaluatePasswordPolicy(password);
+    if (!pwdEval.ok) {
       skippedRows.push({
         line: lineNum,
         email,
-        reason: "Password must be at least 6 characters.",
+        reason: pwdEval.error || "Password violates strong password policy (8-25 chars).",
       });
       continue;
     }

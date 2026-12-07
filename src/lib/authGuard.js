@@ -10,6 +10,15 @@ export { isValidFirebaseKey };
  * @param {Request} req - The incoming Next.js Request
  * @returns {Promise<{ authorized: boolean, status?: number, message?: string, callerUid?: string, email?: string }>}
  */
+export function extractClientIp(req) {
+  const fwd = req?.headers?.get?.("x-forwarded-for");
+  if (fwd) {
+    const first = fwd.split(",")[0]?.trim();
+    if (first) return first;
+  }
+  return req?.headers?.get?.("x-real-ip")?.trim() || "unknown";
+}
+
 export async function verifyCaller(req) {
   if (!adminAuth) {
     return {
@@ -52,10 +61,33 @@ export async function verifyCaller(req) {
         message: "Email verification required before accessing this resource.",
       };
     }
+
+    if (
+      adminDb &&
+      decodedToken.firebase?.sign_in_provider !== "anonymous" &&
+      isValidFirebaseKey(decodedToken.uid)
+    ) {
+      try {
+        const blockedSnap = await adminDb
+          .ref(`users/${decodedToken.uid}/isBlocked`)
+          .once("value");
+        if (blockedSnap.val() === true) {
+          return {
+            authorized: false,
+            status: 403,
+            message: "Forbidden: Account access has been suspended.",
+          };
+        }
+      } catch (blockErr) {
+        console.warn("Caller block-status check warning:", blockErr?.message || blockErr);
+      }
+    }
+
     return {
       authorized: true,
       callerUid: decodedToken.uid,
       email,
+      isAnonymous: decodedToken.firebase?.sign_in_provider === "anonymous",
     };
   } catch (err) {
     const isRevoked =

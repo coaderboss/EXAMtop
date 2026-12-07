@@ -141,7 +141,16 @@ export default function AuthPortalExperience() {
         setErrorCode(res?.code || null);
         setLoginError(res?.error || "Incorrect email or password.");
       } else {
-        setSuccessMsg("Verified! Redirecting to your portal...");
+        const loggedRole = res?.profile?.role;
+        if (loggedRole && loggedRole !== "admin" && loggedRole !== activeRole) {
+          setSuccessMsg(
+            `Signed in! Redirecting to your registered ${
+              loggedRole === "examiner" ? "Examiner" : "Student"
+            } account...`,
+          );
+        } else {
+          setSuccessMsg("Verified! Redirecting to your portal...");
+        }
       }
     } catch (err) {
       setLoginError(err?.message || "Login failed.");
@@ -230,6 +239,16 @@ export default function AuthPortalExperience() {
       if (res?.cancelled) return;
       if (!res?.success) {
         setLoginError(res?.error || "Google sign-in failed. Please try again.");
+      } else if (
+        res?.profile?.role &&
+        res.profile.role !== "admin" &&
+        res.profile.role !== activeRole
+      ) {
+        setSuccessMsg(
+          `Signed in! Redirecting to your registered ${
+            res.profile.role === "examiner" ? "Examiner" : "Student"
+          } account...`,
+        );
       }
     } finally {
       setIsGoogleLoading(false);

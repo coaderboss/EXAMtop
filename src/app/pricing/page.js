@@ -5,6 +5,7 @@ import { useAuth } from "../../context/AuthContext";
 import { useRouter } from "next/navigation";
 import { database } from "../../lib/firebase";
 import { ref, get, update } from "firebase/database";
+import { authFetchJson } from "../../lib/authFetch";
 import jsPDF from "jspdf";
 
 export default function PricingPage() {
@@ -18,7 +19,7 @@ export default function PricingPage() {
   // Popup aane par 1.5s ka timeout lagana
   useEffect(() => {
     if (sysAlert) {
-      setCanCloseModal(false);
+      queueMicrotask(() => setCanCloseModal(false));
       const timer = setTimeout(() => setCanCloseModal(true), 1500);
       return () => clearTimeout(timer);
     }
@@ -130,12 +131,10 @@ export default function PricingPage() {
       const planId = planName === "Starter Pack" ? "starter_pack" : planName === "Growth Pack" ? "growth_pack" : "unlimited_vip";
       
       // 2. Fetch Secure Order ID from Backend (No 'amount' sent from client)
-      const orderRes = await fetch("/api/razorpay", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ planId, userId: currentUser.uid }),
+      const { res: orderRes, data: orderData } = await authFetchJson("/api/razorpay", {
+        planId,
+        userId: currentUser.uid,
       });
-      const orderData = await orderRes.json();
 
       if (!orderRes.ok) throw new Error(orderData.error || "Failed to create order");
 
@@ -166,19 +165,13 @@ export default function PricingPage() {
           try {
             // 🚨 ZERO-TRUST SECURITY: Send only signatures and IDs to backend. 
             // The backend /api/verify will strictly credit the account using Firebase Admin.
-            const verifyRes = await fetch("/api/verify", {
-              method: "POST",
-              headers: { "Content-Type": "application/json" },
-              body: JSON.stringify({
-                razorpay_order_id: response.razorpay_order_id,
-                razorpay_payment_id: response.razorpay_payment_id,
-                razorpay_signature: response.razorpay_signature,
-                userId: currentUser.uid,
-                planId: planId
-              }),
+            const { data: verifyData } = await authFetchJson("/api/verify", {
+              razorpay_order_id: response.razorpay_order_id,
+              razorpay_payment_id: response.razorpay_payment_id,
+              razorpay_signature: response.razorpay_signature,
+              userId: currentUser.uid,
+              planId: planId,
             });
-            
-            const verifyData = await verifyRes.json();
 
             if (!verifyData.success) {
               throw new Error("Security breach: Payment signature mismatch or backend rejection.");

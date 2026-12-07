@@ -2,6 +2,7 @@ import crypto from "crypto";
 import Razorpay from "razorpay";
 import { NextResponse } from "next/server";
 import { adminDb } from "../../../lib/firebaseAdmin";
+import { verifyCaller } from "../../../lib/authGuard";
 
 export const dynamic = 'force-dynamic';
 
@@ -19,6 +20,14 @@ const PLAN_CONFIG = {
 
 export async function POST(req) {
   try {
+    const authCheck = await verifyCaller(req);
+    if (!authCheck.authorized || authCheck.isAnonymous) {
+      return NextResponse.json(
+        { success: false, error: authCheck.message || "Unauthorized" },
+        { status: authCheck.status || 401 },
+      );
+    }
+
     const {
       razorpay_order_id,
       razorpay_payment_id,
@@ -26,6 +35,13 @@ export async function POST(req) {
       userId,
       planId,
     } = await req.json();
+
+    if (!userId || userId !== authCheck.callerUid) {
+      return NextResponse.json(
+        { success: false, error: "Forbidden: Account identity mismatch." },
+        { status: 403 },
+      );
+    }
     const secret = process.env.RAZORPAY_KEY_SECRET;
 
     // 1. Cryptographic Signature Verification

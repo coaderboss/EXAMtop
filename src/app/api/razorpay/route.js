@@ -1,5 +1,6 @@
 import Razorpay from "razorpay";
 import { NextResponse } from "next/server";
+import { verifyCaller } from "../../../lib/authGuard";
 
 export const dynamic = 'force-dynamic';
 
@@ -17,9 +18,17 @@ const PLAN_PRICES = {
 
 export async function POST(req) {
   try {
-    const { planId, userId } = await req.json(); 
+    const authCheck = await verifyCaller(req);
+    if (!authCheck.authorized || authCheck.isAnonymous) {
+      return NextResponse.json({ error: authCheck.message || "Unauthorized" }, { status: authCheck.status || 401 });
+    }
 
-    if (!userId) return NextResponse.json({ error: "Unauthorized" }, { status: 401 });
+    const { planId, userId } = await req.json(); 
+    const resolvedUserId = userId ? String(userId).trim() : authCheck.callerUid;
+
+    if (!resolvedUserId || resolvedUserId !== authCheck.callerUid) {
+      return NextResponse.json({ error: "Forbidden: Account identity mismatch." }, { status: 403 });
+    }
     
     if (!planId || !PLAN_PRICES[planId]) {
       return NextResponse.json({ error: "Invalid Plan Selected." }, { status: 400 });
@@ -30,8 +39,8 @@ export async function POST(req) {
     const options = {
       amount: exactAmount * 100, // INR in paise
       currency: "INR",
-      receipt: `rcpt_${userId.substring(0,5)}_${Date.now()}`,
-      notes: { planId, userId }
+      receipt: `rcpt_${resolvedUserId.substring(0, 5)}_${Date.now()}`,
+      notes: { planId, userId: resolvedUserId }
     };
 
     const order = await razorpay.orders.create(options);

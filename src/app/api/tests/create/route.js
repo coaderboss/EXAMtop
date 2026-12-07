@@ -88,6 +88,12 @@ export async function POST(req) {
         { status: 403 },
       );
     }
+    if (userRecord.profileLocked === false && roleVal !== "admin") {
+      return NextResponse.json(
+        { error: "Complete onboarding profile verification before publishing exams." },
+        { status: 403 },
+      );
+    }
 
     let body;
     try {

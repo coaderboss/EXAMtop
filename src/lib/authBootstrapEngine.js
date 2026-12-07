@@ -153,3 +153,72 @@ export function buildServerUserRecord({
 
   return record;
 }
+
+/**
+ * Normalizes a student Roll Number / ID safely (trimmed uppercase, stripped control chars, max 40 chars).
+ */
+export function normalizeRollNo(rawRoll) {
+  return String(rawRoll || "")
+    .replace(/[\u0000-\u001F\u007F]/g, "")
+    .trim()
+    .toUpperCase()
+    .slice(0, 40);
+}
+
+/**
+ * Pure bounded O(1) LRU Sliding-Window Rate Limiter for auth & API endpoints.
+ * Prevents unbounded memory growth by capping tracked keys via ES Map insertion order.
+ */
+export class SlidingWindowRateLimiter {
+  constructor({ maxKeys = 4096 } = {}) {
+    this.maxKeys = Math.max(64, Number(maxKeys) || 4096);
+    this.buckets = new Map();
+  }
+
+  consume(rawKey, { maxRequests = 30, windowMs = 60_000, now = Date.now() } = {}) {
+    const key = String(rawKey || "global");
+    const limit = Math.max(1, Number(maxRequests) || 30);
+    const windowSize = Math.max(1000, Number(windowMs) || 60_000);
+
+    let timestamps = this.buckets.get(key);
+    if (timestamps) {
+      // Promote recently accessed bucket in O(1)
+      this.buckets.delete(key);
+    } else {
+      if (this.buckets.size >= this.maxKeys) {
+        const oldestKey = this.buckets.keys().next().value;
+        if (oldestKey !== undefined) this.buckets.delete(oldestKey);
+      }
+      timestamps = [];
+    }
+
+    const cutoff = now - windowSize;
+    // Evict expired leading timestamps (monotonic non-decreasing queue)
+    let dropIdx = 0;
+    while (dropIdx < timestamps.length && timestamps[dropIdx] <= cutoff) {
+      dropIdx++;
+    }
+    if (dropIdx > 0) {
+      timestamps = timestamps.slice(dropIdx);
+    }
+
+    if (timestamps.length >= limit) {
+      this.buckets.set(key, timestamps);
+      const oldestActive = timestamps[0] || now;
+      const retryAfterMs = Math.max(1000, oldestActive + windowSize - now);
+      return {
+        allowed: false,
+        remaining: 0,
+        retryAfterSec: Math.ceil(retryAfterMs / 1000),
+      };
+    }
+
+    timestamps.push(now);
+    this.buckets.set(key, timestamps);
+    return {
+      allowed: true,
+      remaining: Math.max(0, limit - timestamps.length),
+      retryAfterSec: 0,
+    };
+  }
+}

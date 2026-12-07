@@ -18,6 +18,7 @@ function Header() {
   const {
     currentUser,
     userRole,
+    loading: authLoading,
     isRevalidating,
     deleteMyAccount,
     logout,
@@ -43,6 +44,39 @@ function Header() {
     rollNo: "",
   });
   const settingsRef = useRef(null);
+
+  // Global onboarding enforcement: unlocked authenticated non-admin accounts cannot bypass /onboarding via URL
+  useEffect(() => {
+    if (
+      authLoading ||
+      !currentUser ||
+      currentUser.isAnonymous ||
+      userRole === "guest" ||
+      userRole === "admin"
+    ) {
+      return;
+    }
+    const workspacePrefixes = [
+      "/dashboard",
+      "/student-dashboard",
+      "/create",
+      "/tests",
+      "/results",
+      "/student",
+      "/student-results",
+      "/arena",
+      "/admin",
+      "/pricing",
+    ];
+    if (
+      currentUser.profileLocked === false &&
+      workspacePrefixes.some(
+        (prefix) => pathname === prefix || pathname?.startsWith(`${prefix}/`),
+      )
+    ) {
+      router.replace("/onboarding");
+    }
+  }, [authLoading, currentUser, userRole, pathname, router]);
 
   // Silent background auto-revalidation when returning after idle (>20s) or regaining connectivity
   useEffect(() => {
@@ -225,17 +259,38 @@ function Header() {
     }, 3000);
   };
 
-  //   PROFILE SAVE FUNCTION (Jo miss ho gaya tha)
+  //   PROFILE SAVE FUNCTION
   const saveProfile = async () => {
     if (!currentUser?.uid) return;
+    const cleanRoll = (profileData.rollNo || "")
+      .trim()
+      .toUpperCase()
+      .slice(0, 40);
+    const cleanCollege = (profileData.college || "").trim().slice(0, 120);
+    const cleanPhone = (profileData.phone || "").trim().slice(0, 24);
+
+    if (userRole !== "examiner" && userRole !== "admin" && cleanRoll.length < 2) {
+      showToast("Exam ID / Roll Number must be at least 2 characters.", "error");
+      return;
+    }
+
     setIsSavingProfile(true);
     try {
-      await update(ref(database, `users/${currentUser.uid}`), {
-        college: profileData.college || "",
-        phone: profileData.phone || "",
-        rollNo: profileData.rollNo || "",
+      const updatePatch = {
+        college: cleanCollege,
+        phone: cleanPhone,
+      };
+      if (userRole !== "examiner") {
+        updatePatch.rollNo = cleanRoll;
+      }
+      await update(ref(database, `users/${currentUser.uid}`), updatePatch);
+      setProfileData({
+        college: cleanCollege,
+        phone: cleanPhone,
+        rollNo: userRole !== "examiner" ? cleanRoll : profileData.rollNo,
       });
       setIsEditingProfile(false);
+      triggerSilentRefresh("profile_update");
       showToast("Profile updated successfully!", "success");
     } catch (e) {
       console.error("Save profile error:", e);
@@ -568,7 +623,7 @@ function Header() {
                     ></i>{" "}
                     Page Guide
                   </button>
-                  {currentUser && userRole !== "guest" && (
+                  {currentUser && !currentUser.isAnonymous && userRole !== "guest" && (
                     <div
                       style={{
                         marginTop: "4px",

@@ -12,9 +12,14 @@ import {
   sanitizeIntendedRole,
   generateUniqueExaminerId,
   buildServerUserRecord,
+  normalizeRollNo,
+  SlidingWindowRateLimiter,
 } from "../../../../lib/authBootstrapEngine";
+import { extractClientIp } from "../../../../lib/authGuard";
 
 export const dynamic = "force-dynamic";
+
+const bootstrapRateLimiter = new SlidingWindowRateLimiter({ maxKeys: 4096 });
 
 async function loadExistingExaminerIds() {
   const snap = await adminDb
@@ -115,6 +120,25 @@ export async function POST(req) {
       );
     }
 
+    const clientIp = extractClientIp(req);
+    const rateCheck = bootstrapRateLimiter.consume(`boot:${uid}:${clientIp}`, {
+      maxRequests: 45,
+      windowMs: 60_000,
+    });
+    if (!rateCheck.allowed) {
+      return NextResponse.json(
+        {
+          success: false,
+          code: "RATE_LIMITED",
+          message: `Too many authentication requests. Retry in ${rateCheck.retryAfterSec}s.`,
+        },
+        {
+          status: 429,
+          headers: { "Retry-After": String(rateCheck.retryAfterSec) },
+        },
+      );
+    }
+
     if (decodedToken.firebase?.sign_in_provider === "anonymous") {
       return NextResponse.json(
         { success: false, message: "Anonymous users cannot bootstrap accounts." },
@@ -122,10 +146,88 @@ export async function POST(req) {
       );
     }
 
+    const body = await req.json().catch(() => ({}));
+    const action = String(body?.action || "ensure").trim();
     const email = String(decodedToken.email || "").trim().toLowerCase();
     const isOfficialAccount = email.endsWith("@examitop.in");
     const isPasswordProvider =
       decodedToken.firebase?.sign_in_provider === "password";
+
+    // Strict registration-only pre-verification provisioning (never returns active session)
+    if (action === "register_profile") {
+      if (isOfficialAccount) {
+        return NextResponse.json(
+          { success: false, message: "Restricted email domain cannot be registered publicly." },
+          { status: 403 },
+        );
+      }
+
+      const regRef = adminDb.ref(`users/${uid}`);
+      const preSnap = await regRef.once("value");
+      if (preSnap.exists()) {
+        return NextResponse.json(
+          { success: false, code: "ALREADY_REGISTERED", message: "Account profile already provisioned." },
+          { status: 409 },
+        );
+      }
+
+      const regRole = sanitizeIntendedRole(body?.intendedRole);
+      const regName = String(body?.displayName || decodedToken.name || "").trim();
+      const regCollege = String(body?.college || "").trim();
+      const regRoll = normalizeRollNo(body?.rollNo || "");
+
+      if (regName.length < 2 || regName.length > 100) {
+        return NextResponse.json(
+          { success: false, message: "Full Legal Name (2-100 chars) is required." },
+          { status: 400 },
+        );
+      }
+      if (regRole === "examiner" && (regCollege.length < 2 || regCollege.length > 120)) {
+        return NextResponse.json(
+          { success: false, message: "Coaching / Institution name (2-120 chars) is required for Examiners." },
+          { status: 400 },
+        );
+      }
+      if (regRole === "student" && (regRoll.length < 2 || regRoll.length > 40)) {
+        return NextResponse.json(
+          { success: false, message: "Roll Number / Student ID (2-40 chars) is required for Students." },
+          { status: 400 },
+        );
+      }
+
+      const [hasClaimed, existingExaminerIds] = await Promise.all([
+        checkEmailBlacklist(email),
+        regRole === "examiner" ? loadExistingExaminerIds() : Promise.resolve(new Set()),
+      ]);
+
+      const newRecord = buildServerUserRecord({
+        uid,
+        email,
+        displayName: regName,
+        intendedRole: regRole,
+        hasClaimedFreeTokens: hasClaimed,
+        college: regCollege,
+        rollNo: regRoll,
+        lockProfileImmediately: true,
+        existingExaminerIds,
+      });
+
+      const txRes = await regRef.transaction((cur) => {
+        if (cur) return cur;
+        return newRecord;
+      });
+      if (!txRes.committed) {
+        return NextResponse.json(
+          { success: false, code: "ALREADY_REGISTERED", message: "Account profile already exists." },
+          { status: 409 },
+        );
+      }
+
+      return NextResponse.json({
+        success: true,
+        awaitingVerification: true,
+      });
+    }
 
     if (isPasswordProvider && !decodedToken.email_verified && !isOfficialAccount) {
       return NextResponse.json(
@@ -138,8 +240,6 @@ export async function POST(req) {
       );
     }
 
-    const body = await req.json().catch(() => ({}));
-    const action = String(body?.action || "ensure").trim();
     const userRef = adminDb.ref(`users/${uid}`);
 
     // --- ACCOUNT SELF-DELETION (Server-Authoritative Cleanup + Blacklist) ---
