@@ -13,10 +13,7 @@ import {
   coalesceCachedFetch,
   invalidateServerExamCache,
 } from "../../../lib/serverExamCache";
-import {
-  evaluateFreeTierCapacity,
-  isUnlimitedPlanActive,
-} from "../../../lib/billingEngine";
+import { enforceFreeTierDoor } from "../../../lib/freeTierTurnstile";
 export const dynamic = "force-dynamic";
 
 const evalRateLimiter = new SlidingWindowRateLimiter({ maxKeys: 4096 });
@@ -332,82 +329,24 @@ export async function POST(req) {
       );
     }
 
-    // 1.6. Server-side Free-Tier Capacity Guard (Enforced on BOTH split & legacy exams)
-    const isCreator = Boolean(activeTestMeta?.creatorUid && activeTestMeta.creatorUid === callerUid);
-    if (activeTestMeta?.creatorUid && !isCreator) {
-      const isFreeTokenTest =
-        activeTestMeta.tokenType === "free" || !activeTestMeta.tokenType;
-      if (isFreeTokenTest) {
-        let creatorUnlimited = false;
-        try {
-          creatorUnlimited = await coalesceCachedFetch(
-            `creator_plan:${activeTestMeta.creatorUid}`,
-            30_000,
-            async () => {
-              const cSnap = await adminDb
-                .ref(`users/${activeTestMeta.creatorUid}`)
-                .once("value");
-              if (!cSnap.exists()) return false;
-              return isUnlimitedPlanActive(cSnap.val() || {}).active;
-            },
-          );
-        } catch {
-          creatorUnlimited = false;
-        }
-
-        if (!creatorUnlimited) {
-          const [sessionsSnap, liveSubCountSnap] = await Promise.all([
-            adminDb
-              .ref(`exam_sessions/${testId}`)
-              .once("value")
-              .catch(() => null),
-            !isLegacy
-              ? adminDb
-                  .ref(`tests_metadata/${testId}/submissionCount`)
-                  .once("value")
-                  .catch(() => null)
-              : adminDb
-                  .ref(`tests/${legacyTestKey}/submissions`)
-                  .once("value")
-                  .catch(() => null),
-          ]);
-
-          const sessionUids =
-            sessionsSnap && sessionsSnap.exists()
-              ? Object.keys(sessionsSnap.val() || {})
-              : [];
-
-          let currentSubmittedCount = Number(activeTestMeta.submissionCount || 0);
-          if (liveSubCountSnap && liveSubCountSnap.exists()) {
-            const val = liveSubCountSnap.val();
-            currentSubmittedCount = !isLegacy
-              ? Number(val || 0)
-              : Array.isArray(val)
-                ? val.filter(Boolean).length
-                : Object.keys(val || {}).length;
-          }
-
-          const capCheck = evaluateFreeTierCapacity({
-            testMeta: activeTestMeta,
-            submittedCount: currentSubmittedCount,
-            sessionUids,
-            callerUid,
-            creatorIsUnlimited: false,
-            isCreator: false,
-          });
-
-          if (!capCheck.allowed) {
-            return NextResponse.json(
-              {
-                success: false,
-                code: "FREE_TIER_FULL",
-                message: capCheck.message,
-              },
-              { status: 403 },
-            );
-          }
-        }
-      }
+    // 1.6. Server-side Free-Tier Submission Door Guard (Guard 2: Atomic 10-Seat Turnstile)
+    const submitDoorCheck = await enforceFreeTierDoor({
+      testMeta: activeTestMeta,
+      callerUid,
+      isAdmin: Boolean(accessCheck?.isPrivileged),
+      isLegacy,
+      legacyTestKey,
+      mode: "submit",
+    });
+    if (!submitDoorCheck.allowed) {
+      return NextResponse.json(
+        {
+          success: false,
+          code: "FREE_TIER_FULL",
+          message: submitDoorCheck.message,
+        },
+        { status: 403 },
+      );
     }
 
     // 2. THE MASTER EVALUATION ENGINE (Hardened O(Q) via examEngine.js)

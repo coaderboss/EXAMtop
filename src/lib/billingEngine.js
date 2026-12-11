@@ -350,15 +350,14 @@ export function evaluateFreeTierCapacity({
     return {
       allowed: true,
       isFreeTest: true,
-      occupied: distinctSessionSet.size,
+      occupied: Math.max(0, Number(submittedCount) || 0) + distinctSessionSet.size,
       limit: FREE_TIER_MAX_STUDENTS,
     };
   }
 
-  const occupied = Math.max(
-    Math.max(0, Number(submittedCount) || 0),
-    distinctSessionSet.size,
-  );
+  // Distinct active sessions (unsubmitted) + finalized submissions = true occupied seats
+  const occupied =
+    Math.max(0, Number(submittedCount) || 0) + distinctSessionSet.size;
 
   if (occupied >= FREE_TIER_MAX_STUDENTS) {
     return {
@@ -375,6 +374,140 @@ export function evaluateFreeTierCapacity({
     isFreeTest: true,
     occupied,
     limit: FREE_TIER_MAX_STUDENTS,
+  };
+}
+
+/**
+ * Pure deterministic atomic state-machine transition for the 10-seat Free-Tier Turnstile (`free_tier_seats/${testId}`).
+ * Enforces BOTH Door 1 ("entry") and Door 2 ("submit") inside a single O(1) serialized RTDB transaction.
+ */
+export function applyTurnstileSeatTransition(
+  currentLedger,
+  {
+    callerUid,
+    mode = "entry",
+    seedCount = 0,
+    nowMs = Date.now(),
+    limit = FREE_TIER_MAX_STUDENTS,
+  } = {},
+) {
+  const cleanUid = String(callerUid || "").trim();
+  if (!cleanUid) {
+    return { action: "abort_invalid", count: 0, submittedCount: 0, ledger: null };
+  }
+
+  const baseLedger =
+    currentLedger && typeof currentLedger === "object" ? currentLedger : null;
+  const seats =
+    baseLedger?.seats && typeof baseLedger.seats === "object"
+      ? { ...baseLedger.seats }
+      : {};
+  const submitted =
+    baseLedger?.submitted && typeof baseLedger.submitted === "object"
+      ? { ...baseLedger.submitted }
+      : {};
+
+  const safeSeed = Math.max(0, Math.floor(Number(seedCount) || 0));
+  const entryCount = baseLedger
+    ? Math.max(
+        Math.floor(Number(baseLedger.count || 0)),
+        Object.keys(seats).length,
+      )
+    : safeSeed;
+  const subCount = baseLedger
+    ? Math.max(
+        Math.floor(Number(baseLedger.submittedCount || 0)),
+        Object.keys(submitted).length,
+      )
+    : safeSeed;
+
+  const hasEntrySeat = Boolean(seats[cleanUid]);
+  const hasSubmittedSeat = Boolean(submitted[cleanUid]);
+
+  if (mode === "submit") {
+    if (hasSubmittedSeat) {
+      return {
+        action: "idempotent",
+        count: entryCount,
+        submittedCount: subCount,
+        ledger: baseLedger,
+      };
+    }
+
+    // Reject if caller bypassed entry door AND 10 seats are already occupied or submitted
+    if (!hasEntrySeat && (entryCount >= limit || subCount >= limit)) {
+      return {
+        action: "abort_full",
+        count: entryCount,
+        submittedCount: subCount,
+        ledger: baseLedger,
+      };
+    }
+
+    // Even if holding a stale entry seat, hard-cap submissions at limit
+    if (subCount >= limit) {
+      return {
+        action: "abort_full",
+        count: entryCount,
+        submittedCount: subCount,
+        ledger: baseLedger,
+      };
+    }
+
+    if (!hasEntrySeat) {
+      seats[cleanUid] = nowMs;
+    }
+    submitted[cleanUid] = nowMs;
+    const nextEntryCount = hasEntrySeat ? entryCount : entryCount + 1;
+    const nextSubCount = subCount + 1;
+
+    return {
+      action: "claim",
+      count: nextEntryCount,
+      submittedCount: nextSubCount,
+      ledger: {
+        count: nextEntryCount,
+        submittedCount: nextSubCount,
+        seats,
+        submitted,
+        updatedAt: nowMs,
+      },
+    };
+  }
+
+  // Default: mode === "entry"
+  if (hasEntrySeat || hasSubmittedSeat) {
+    return {
+      action: "idempotent",
+      count: entryCount,
+      submittedCount: subCount,
+      ledger: baseLedger,
+    };
+  }
+
+  if (entryCount >= limit || subCount >= limit) {
+    return {
+      action: "abort_full",
+      count: entryCount,
+      submittedCount: subCount,
+      ledger: baseLedger,
+    };
+  }
+
+  seats[cleanUid] = nowMs;
+  const nextCount = entryCount + 1;
+
+  return {
+    action: "claim",
+    count: nextCount,
+    submittedCount: subCount,
+    ledger: {
+      count: nextCount,
+      submittedCount: subCount,
+      seats,
+      submitted,
+      updatedAt: nowMs,
+    },
   };
 }
 

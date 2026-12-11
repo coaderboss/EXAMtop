@@ -145,6 +145,7 @@ export async function POST(req) {
         [`test_submissions/${testId}`]: null,
         [`exam_sessions/${testId}`]: null,
         [`live_sessions/${testId}`]: null,
+        [`free_tier_seats/${testId}`]: null,
       };
       if (dbKey) {
         updates[`tests/${dbKey}`] = null;
@@ -156,6 +157,7 @@ export async function POST(req) {
       await adminDb.ref().update(updates);
       invalidateServerExamCache(`eval_paper:${testId}`);
       invalidateServerExamCache(`leaderboard_bundle:${testId}`);
+      invalidateServerExamCache(`free_door_closed:${testId}`);
       invalidateServerExamCache("admin_");
 
       await writeAdminAuditLog({

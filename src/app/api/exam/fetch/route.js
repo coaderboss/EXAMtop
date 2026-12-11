@@ -10,9 +10,9 @@ import {
   recordInvalidCodeAttempt,
 } from "../../../../lib/serverExamCache";
 import {
-  evaluateFreeTierCapacity,
-  isUnlimitedPlanActive,
-} from "../../../../lib/billingEngine";
+  checkCreatorUnlimitedActive,
+  enforceFreeTierDoor,
+} from "../../../../lib/freeTierTurnstile";
 import { evaluateExamAccessWindow } from "../../../../lib/examEngine";
 
 export const dynamic = "force-dynamic";
@@ -59,67 +59,6 @@ async function checkCandidateAlreadySubmitted({ testMeta, callerUid }) {
   } catch {
     return false;
   }
-}
-
-async function resolveCreatorUnlimitedActive(creatorUid) {
-  if (!creatorUid || !adminDb) return false;
-  try {
-    return await coalesceCachedFetch(
-      `creator_plan:${creatorUid}`,
-      30_000,
-      async () => {
-        const cSnap = await adminDb.ref(`users/${creatorUid}`).once("value");
-        if (!cSnap.exists()) return false;
-        return isUnlimitedPlanActive(cSnap.val() || {}).active;
-      },
-    );
-  } catch {
-    return false;
-  }
-}
-
-async function checkExamFreeTierSeat({ testMeta, callerUid = "" }) {
-  if (!testMeta || !adminDb) return { allowed: true };
-  const isCreator =
-    Boolean(callerUid) &&
-    Boolean(testMeta.creatorUid) &&
-    callerUid === testMeta.creatorUid;
-  if (isCreator) return { allowed: true };
-
-  const isFreeTest = !testMeta.tokenType || testMeta.tokenType === "free";
-  if (!isFreeTest) return { allowed: true };
-
-  const creatorIsUnlimited = await resolveCreatorUnlimitedActive(testMeta.creatorUid);
-  if (creatorIsUnlimited) return { allowed: true };
-
-  const [sessionsSnap, liveMetaSnap] = await Promise.all([
-    adminDb
-      .ref(`exam_sessions/${testMeta.id}`)
-      .once("value")
-      .catch(() => null),
-    adminDb
-      .ref(`tests_metadata/${testMeta.id}/submissionCount`)
-      .once("value")
-      .catch(() => null),
-  ]);
-
-  const sessionUids =
-    sessionsSnap && sessionsSnap.exists()
-      ? Object.keys(sessionsSnap.val() || {})
-      : [];
-  const submittedCount =
-    liveMetaSnap && liveMetaSnap.exists()
-      ? Number(liveMetaSnap.val() || 0)
-      : Number(testMeta.submissionCount || 0);
-
-  return evaluateFreeTierCapacity({
-    testMeta,
-    submittedCount,
-    sessionUids,
-    callerUid,
-    creatorIsUnlimited,
-    isCreator,
-  });
 }
 
 function sanitizeQuestionForCandidate(q) {
@@ -248,9 +187,11 @@ export async function POST(req) {
         }
       }
 
-      const seatCheck = await checkExamFreeTierSeat({
+      const seatCheck = await enforceFreeTierDoor({
         testMeta,
         callerUid: authResult.callerUid,
+        isAdmin: Boolean(windowCheck.isPrivileged),
+        mode: "entry",
       });
       if (!seatCheck.allowed) {
         return NextResponse.json(
@@ -453,7 +394,7 @@ export async function GET(req) {
         });
 
         // 5. Coalesced creator unlimited plan lookup (expiry-aware, prevents 10K+ client reads)
-        const creatorIsUnlimited = await resolveCreatorUnlimitedActive(
+        const creatorIsUnlimited = await checkCreatorUnlimitedActive(
           testMeta.creatorUid,
         );
 
@@ -499,16 +440,19 @@ export async function GET(req) {
       );
     }
 
-    const [entrySeatCheck, alreadySubmitted] = await Promise.all([
-      checkExamFreeTierSeat({
-        testMeta: safeTestObj,
-        callerUid,
-      }),
-      checkCandidateAlreadySubmitted({
-        testMeta: safeTestObj,
-        callerUid,
-      }),
-    ]);
+    const alreadySubmitted = await checkCandidateAlreadySubmitted({
+      testMeta: safeTestObj,
+      callerUid,
+    });
+
+    const entrySeatCheck = alreadySubmitted
+      ? { allowed: true, reason: "ALREADY_SUBMITTED" }
+      : await enforceFreeTierDoor({
+          testMeta: safeTestObj,
+          callerUid,
+          isAdmin: Boolean(accessCheck.isPrivileged),
+          mode: "entry",
+        });
 
     if (!entrySeatCheck.allowed) {
       return NextResponse.json(
