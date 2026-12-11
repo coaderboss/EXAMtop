@@ -8,8 +8,73 @@ import {
   isInvalidCodeRateLimited,
   recordInvalidCodeAttempt,
 } from "../../../../lib/serverExamCache";
+import {
+  evaluateFreeTierCapacity,
+  isUnlimitedPlanActive,
+} from "../../../../lib/billingEngine";
 
 export const dynamic = "force-dynamic";
+
+async function resolveCreatorUnlimitedActive(creatorUid) {
+  if (!creatorUid || !adminDb) return false;
+  try {
+    return await coalesceCachedFetch(
+      `creator_plan:${creatorUid}`,
+      30_000,
+      async () => {
+        const cSnap = await adminDb.ref(`users/${creatorUid}`).once("value");
+        if (!cSnap.exists()) return false;
+        return isUnlimitedPlanActive(cSnap.val() || {}).active;
+      },
+    );
+  } catch {
+    return false;
+  }
+}
+
+async function checkExamFreeTierSeat({ testMeta, callerUid = "" }) {
+  if (!testMeta || !adminDb) return { allowed: true };
+  const isCreator =
+    Boolean(callerUid) &&
+    Boolean(testMeta.creatorUid) &&
+    callerUid === testMeta.creatorUid;
+  if (isCreator) return { allowed: true };
+
+  const isFreeTest = !testMeta.tokenType || testMeta.tokenType === "free";
+  if (!isFreeTest) return { allowed: true };
+
+  const creatorIsUnlimited = await resolveCreatorUnlimitedActive(testMeta.creatorUid);
+  if (creatorIsUnlimited) return { allowed: true };
+
+  const [sessionsSnap, liveMetaSnap] = await Promise.all([
+    adminDb
+      .ref(`exam_sessions/${testMeta.id}`)
+      .once("value")
+      .catch(() => null),
+    adminDb
+      .ref(`tests_metadata/${testMeta.id}/submissionCount`)
+      .once("value")
+      .catch(() => null),
+  ]);
+
+  const sessionUids =
+    sessionsSnap && sessionsSnap.exists()
+      ? Object.keys(sessionsSnap.val() || {})
+      : [];
+  const submittedCount =
+    liveMetaSnap && liveMetaSnap.exists()
+      ? Number(liveMetaSnap.val() || 0)
+      : Number(testMeta.submissionCount || 0);
+
+  return evaluateFreeTierCapacity({
+    testMeta,
+    submittedCount,
+    sessionUids,
+    callerUid,
+    creatorIsUnlimited,
+    isCreator,
+  });
+}
 
 function sanitizeQuestionForCandidate(q) {
   if (!q || typeof q !== "object") return q;
@@ -51,6 +116,37 @@ export async function POST(req) {
         { success: false, message: "Valid testId is required." },
         { status: 400 },
       );
+    }
+
+    const testMetaSnap = await adminDb
+      .ref(`tests_metadata/${testId}`)
+      .once("value");
+    let testMeta = testMetaSnap.exists()
+      ? { id: testId, ...testMetaSnap.val() }
+      : null;
+
+    if (!testMeta && (await hasLegacyTestsNode(adminDb))) {
+      const legacyDirect = await adminDb.ref(`tests/${testId}`).once("value");
+      if (legacyDirect.exists()) {
+        testMeta = { id: testId, ...(legacyDirect.val() || {}) };
+      }
+    }
+
+    if (testMeta) {
+      const seatCheck = await checkExamFreeTierSeat({
+        testMeta,
+        callerUid: authResult.callerUid,
+      });
+      if (!seatCheck.allowed) {
+        return NextResponse.json(
+          {
+            success: false,
+            code: "FREE_TIER_FULL",
+            message: seatCheck.message,
+          },
+          { status: 403 },
+        );
+      }
     }
 
     const sessionRef = adminDb.ref(
@@ -220,28 +316,10 @@ export async function GET(req) {
           return safeQ;
         });
 
-        // 5. Coalesced creator unlimited plan lookup (prevents 10K+ client reads on /users/$creatorUid)
-        let creatorIsUnlimited = false;
-        if (testMeta.creatorUid) {
-          try {
-            creatorIsUnlimited = await coalesceCachedFetch(
-              `creator_plan:${testMeta.creatorUid}`,
-              30_000,
-              async () => {
-                const cSnap = await adminDb
-                  .ref(`users/${testMeta.creatorUid}`)
-                  .once("value");
-                if (!cSnap.exists()) return false;
-                const cVal = cSnap.val() || {};
-                return Boolean(
-                  cVal.is_unlimited === true || cVal.plan === "unlimited",
-                );
-              },
-            );
-          } catch {
-            creatorIsUnlimited = false;
-          }
-        }
+        // 5. Coalesced creator unlimited plan lookup (expiry-aware, prevents 10K+ client reads)
+        const creatorIsUnlimited = await resolveCreatorUnlimitedActive(
+          testMeta.creatorUid,
+        );
 
         const safeObj = {
           ...testMeta,
@@ -258,6 +336,29 @@ export async function GET(req) {
       return NextResponse.json(
         { success: false, message: "Invalid Test Code." },
         { status: 404 },
+      );
+    }
+
+    // Real-time 10-student free-tier gate evaluated OUTSIDE 15s paper cache
+    let optionalCallerUid = "";
+    if (req.headers.get("authorization")?.startsWith("Bearer ")) {
+      const optAuth = await verifyCaller(req).catch(() => null);
+      if (optAuth?.authorized && optAuth.callerUid) {
+        optionalCallerUid = optAuth.callerUid;
+      }
+    }
+    const entrySeatCheck = await checkExamFreeTierSeat({
+      testMeta: safeTestObj,
+      callerUid: optionalCallerUid,
+    });
+    if (!entrySeatCheck.allowed) {
+      return NextResponse.json(
+        {
+          success: false,
+          code: "FREE_TIER_FULL",
+          message: entrySeatCheck.message,
+        },
+        { status: 403, headers: { "Cache-Control": "no-store" } },
       );
     }
 

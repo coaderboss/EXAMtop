@@ -16,6 +16,7 @@ import {
   SlidingWindowRateLimiter,
 } from "../../../../lib/authBootstrapEngine";
 import { extractClientIp } from "../../../../lib/authGuard";
+import { resolveExaminerTokenState } from "../../../../lib/billingEngine";
 
 export const dynamic = "force-dynamic";
 
@@ -46,6 +47,7 @@ async function checkEmailBlacklist(email) {
 }
 
 function toClientSafeProfile(userData, decodedToken) {
+  const tokenState = resolveExaminerTokenState(userData);
   return {
     uid: userData.uid || decodedToken.uid,
     email: userData.email || decodedToken.email || null,
@@ -60,11 +62,12 @@ function toClientSafeProfile(userData, decodedToken) {
     rollNo: userData.rollNo || null,
     examinerId: userData.examinerId || null,
     college: userData.college || "",
-    available_quota:
-      userData.available_quota !== undefined ? userData.available_quota : 3,
-    free_tokens: userData.free_tokens,
-    premium_tokens: userData.premium_tokens,
-    is_unlimited: Boolean(userData.is_unlimited || userData.plan === "unlimited"),
+    available_quota: tokenState.totalTokens,
+    free_tokens: tokenState.freeTokens,
+    premium_tokens: tokenState.premiumTokens,
+    is_unlimited: tokenState.isUnlimited,
+    unlimited_expiry_date: userData.unlimited_expiry_date || null,
+    plan: tokenState.isUnlimited ? "unlimited" : userData.plan || "free",
   };
 }
 

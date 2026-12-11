@@ -31,6 +31,7 @@ import {
   MonthlyScheduleWidget,
   SubjectMatrixWidget,
 } from "../../components/examiner/DashboardWidgets";
+import { resolveExaminerTokenState } from "../../lib/billingEngine";
 
 export default function ExaminerDashboard() {
   const { currentUser, userRole, loading: authLoading } = useAuth();
@@ -89,16 +90,14 @@ export default function ExaminerDashboard() {
           typeof followerRes?.data?.followerCount === "number"
             ? followerRes.data.followerCount
             : null;
+        const tokenState = resolveExaminerTokenState(data);
         const profileObj = {
           tokens: {
-            free:
-              data.free_tokens !== undefined
-                ? Number(data.free_tokens) || 0
-                : Math.min(3, Number(data.available_quota) || 0),
-            premium: Number(data.premium_tokens) || 0,
-            unlimited: Boolean(
-              data.is_unlimited || data.plan === "unlimited",
-            ),
+            free: tokenState.freeTokens,
+            premium: tokenState.premiumTokens,
+            unlimited: tokenState.isUnlimited,
+            daysRemaining: tokenState.daysRemaining,
+            unlimitedExpired: tokenState.unlimitedExpired,
           },
           followersCount:
             serverFollowerCount !== null

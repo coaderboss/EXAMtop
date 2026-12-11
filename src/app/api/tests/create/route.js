@@ -7,6 +7,8 @@ import {
   validatePublishMetadata,
   validateQuestionItem,
 } from "../../../../lib/securityValidators";
+import { deductTestQuotaToken } from "../../../../lib/billingEngine";
+import { invalidateServerExamCache } from "../../../../lib/serverExamCache";
 
 export const dynamic = "force-dynamic";
 
@@ -186,42 +188,19 @@ export async function POST(req) {
       testMetadata.code = generateCleanCode();
     }
 
-    // 2. ATOMIC QUOTA TRANSACTION (PREVENTS TOCTOU RACE CONDITIONS)
+    // 2. ATOMIC QUOTA TRANSACTION (Expiry-Aware & Zero Legacy Spillover)
     const userRef = adminDb.ref(`users/${uid}`);
     let testTokenType = "free";
+    let isUnlimited = false;
 
     const txResult = await userRef.transaction((userData) => {
-      if (!userData) {
-        userData = { free_tokens: 3, available_quota: 3, premium_tokens: 0 };
+      const deducted = deductTestQuotaToken(userData);
+      if (!deducted.ok) {
+        return; // Abort transaction (Zero tokens available or missing user)
       }
-
-      if (userData.is_unlimited || userData.plan === "unlimited") {
-        return userData;
-      }
-
-      const hasNewBuckets = userData.free_tokens !== undefined;
-      const legacyQuota =
-        userData.available_quota !== undefined ? userData.available_quota : 3;
-      const premiumTokens = hasNewBuckets
-        ? userData.premium_tokens || 0
-        : Math.max(0, legacyQuota - 3);
-      const freeTokens = hasNewBuckets
-        ? userData.free_tokens || 0
-        : Math.min(3, legacyQuota);
-
-      if (premiumTokens > 0) {
-        userData.premium_tokens = premiumTokens - 1;
-        userData.available_quota = Math.max(0, legacyQuota - 1);
-        userData.last_deducted_type = "premium";
-        return userData;
-      } else if (freeTokens > 0) {
-        userData.free_tokens = freeTokens - 1;
-        userData.available_quota = Math.max(0, legacyQuota - 1);
-        userData.last_deducted_type = "free";
-        return userData;
-      } else {
-        return; // Abort transaction (Zero tokens available)
-      }
+      testTokenType = deducted.tokenType;
+      isUnlimited = deducted.tokenType === "unlimited";
+      return deducted.updatedUser;
     });
 
     if (!txResult.committed) {
@@ -229,15 +208,6 @@ export async function POST(req) {
         { error: "Limit Exceeded. Zero tokens available." },
         { status: 402 },
       );
-    }
-
-    const finalUser = txResult.snapshot.val() || {};
-    const isUnlimited =
-      finalUser.is_unlimited || finalUser.plan === "unlimited";
-    if (isUnlimited) {
-      testTokenType = "unlimited";
-    } else {
-      testTokenType = finalUser.last_deducted_type || "free";
     }
 
     // Attach normalized optional cutoff, true token type & ownership to metadata
@@ -301,21 +271,29 @@ export async function POST(req) {
       // Rollback quota deduction if exam data write fails
       if (!isUnlimited) {
         await userRef.transaction((data) => {
-          if (!data) return data;
-          data.available_quota = (data.available_quota || 0) + 1;
-          if (testTokenType === "premium") {
-            data.premium_tokens = (data.premium_tokens || 0) + 1;
-          } else {
-            data.free_tokens = (data.free_tokens || 0) + 1;
-          }
+          if (!data || typeof data !== "object") return data;
+          const nextPremium =
+            testTokenType === "premium"
+              ? Math.max(0, Number(data.premium_tokens || 0)) + 1
+              : Math.max(0, Number(data.premium_tokens || 0));
+          const nextFree =
+            testTokenType === "free"
+              ? Math.max(0, Number(data.free_tokens || 0)) + 1
+              : Math.max(0, Number(data.free_tokens || 0));
+          data.premium_tokens = nextPremium;
+          data.free_tokens = nextFree;
+          data.available_quota = nextPremium + nextFree;
           return data;
         });
       }
       throw dbErr;
     }
 
+    invalidateServerExamCache("admin_");
+
     return NextResponse.json({
       success: true,
+      tokenType: testTokenType,
       message: "Exam Published Successfully.",
     });
   } catch (error) {

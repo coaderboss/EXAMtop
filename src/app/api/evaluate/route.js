@@ -8,6 +8,10 @@ import {
   coalesceCachedFetch,
   invalidateServerExamCache,
 } from "../../../lib/serverExamCache";
+import {
+  evaluateFreeTierCapacity,
+  isUnlimitedPlanActive,
+} from "../../../lib/billingEngine";
 export const dynamic = "force-dynamic";
 
 export async function POST(req) {
@@ -276,11 +280,12 @@ export async function POST(req) {
       );
     }
 
-    // 1.6. Server-side Free-Tier Capacity Guard (non-legacy tests)
-    if (!isLegacy && activeTestMeta?.creatorUid && activeTestMeta.creatorUid !== callerUid) {
+    // 1.6. Server-side Free-Tier Capacity Guard (Enforced on BOTH split & legacy exams)
+    const isCreator = Boolean(activeTestMeta?.creatorUid && activeTestMeta.creatorUid === callerUid);
+    if (activeTestMeta?.creatorUid && !isCreator) {
       const isFreeTokenTest =
         activeTestMeta.tokenType === "free" || !activeTestMeta.tokenType;
-      if (isFreeTokenTest && Number(activeTestMeta.submissionCount || 0) >= 10) {
+      if (isFreeTokenTest) {
         let creatorUnlimited = false;
         try {
           creatorUnlimited = await coalesceCachedFetch(
@@ -291,24 +296,64 @@ export async function POST(req) {
                 .ref(`users/${activeTestMeta.creatorUid}`)
                 .once("value");
               if (!cSnap.exists()) return false;
-              const cVal = cSnap.val() || {};
-              return Boolean(
-                cVal.is_unlimited === true || cVal.plan === "unlimited",
-              );
+              return isUnlimitedPlanActive(cSnap.val() || {}).active;
             },
           );
         } catch {
           creatorUnlimited = false;
         }
+
         if (!creatorUnlimited) {
-          return NextResponse.json(
-            {
-              success: false,
-              message:
-                "This free-tier assessment has reached its 10-candidate submission limit.",
-            },
-            { status: 403 },
-          );
+          const [sessionsSnap, liveSubCountSnap] = await Promise.all([
+            adminDb
+              .ref(`exam_sessions/${testId}`)
+              .once("value")
+              .catch(() => null),
+            !isLegacy
+              ? adminDb
+                  .ref(`tests_metadata/${testId}/submissionCount`)
+                  .once("value")
+                  .catch(() => null)
+              : adminDb
+                  .ref(`tests/${legacyTestKey}/submissions`)
+                  .once("value")
+                  .catch(() => null),
+          ]);
+
+          const sessionUids =
+            sessionsSnap && sessionsSnap.exists()
+              ? Object.keys(sessionsSnap.val() || {})
+              : [];
+
+          let currentSubmittedCount = Number(activeTestMeta.submissionCount || 0);
+          if (liveSubCountSnap && liveSubCountSnap.exists()) {
+            const val = liveSubCountSnap.val();
+            currentSubmittedCount = !isLegacy
+              ? Number(val || 0)
+              : Array.isArray(val)
+                ? val.filter(Boolean).length
+                : Object.keys(val || {}).length;
+          }
+
+          const capCheck = evaluateFreeTierCapacity({
+            testMeta: activeTestMeta,
+            submittedCount: currentSubmittedCount,
+            sessionUids,
+            callerUid,
+            creatorIsUnlimited: false,
+            isCreator: false,
+          });
+
+          if (!capCheck.allowed) {
+            return NextResponse.json(
+              {
+                success: false,
+                code: "FREE_TIER_FULL",
+                message: capCheck.message,
+              },
+              { status: 403 },
+            );
+          }
         }
       }
     }

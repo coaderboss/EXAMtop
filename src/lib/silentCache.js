@@ -34,6 +34,8 @@ const AUTH_DISPLAY_FIELDS = [
   "free_tokens",
   "premium_tokens",
   "is_unlimited",
+  "unlimited_expiry_date",
+  "plan",
   "isAnonymous",
 ];
 

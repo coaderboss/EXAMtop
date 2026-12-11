@@ -59,6 +59,7 @@ import ExamSettings from "../../components/create/ExamSettings";
 import StudentPreview from "../../components/create/StudentPreview";
 import JsonStudioTab from "../../components/create/JsonStudioTab";
 import StudioModals from "../../components/create/StudioModals";
+import { resolveExaminerTokenState } from "../../lib/billingEngine";
 
 export default function CreateTest() {
   const { currentUser, userRole, loading: authLoading } = useAuth();
@@ -635,21 +636,15 @@ export default function CreateTest() {
       ]);
       if (snap.exists()) {
         const data = snap.val();
-        const free =
-          data.free_tokens !== undefined
-            ? data.free_tokens
-            : data.available_quota !== undefined
-              ? data.available_quota
-              : 3;
-        const premium = data.premium_tokens || 0;
-        const quotaVal = free + premium;
-        const unlimitedVal = Boolean(
-          data.is_unlimited || data.plan === "unlimited",
-        );
+        const tokenState = resolveExaminerTokenState(data);
+        const quotaVal = tokenState.totalTokens;
+        const unlimitedVal = tokenState.isUnlimited;
         setUserQuota(quotaVal);
         setIsUnlimited(unlimitedVal);
         setSwrCache(uid, "create_quota", {
           quota: quotaVal,
+          freeTokens: tokenState.freeTokens,
+          premiumTokens: tokenState.premiumTokens,
           isUnlimited: unlimitedVal,
         });
       }
@@ -672,9 +667,14 @@ export default function CreateTest() {
         setUserQuota(cached.quota);
         setIsUnlimited(Boolean(cached.isUnlimited));
         fetchLiveQuota(uid, { silent: true });
-      } else if (currentUser.available_quota !== undefined) {
-        setUserQuota(currentUser.available_quota);
-        setIsUnlimited(Boolean(currentUser.is_unlimited));
+      } else if (
+        currentUser.available_quota !== undefined ||
+        currentUser.free_tokens !== undefined ||
+        currentUser.premium_tokens !== undefined
+      ) {
+        const tokenState = resolveExaminerTokenState(currentUser);
+        setUserQuota(tokenState.totalTokens);
+        setIsUnlimited(tokenState.isUnlimited);
         fetchLiveQuota(uid, { silent: true });
       } else {
         fetchLiveQuota(uid, { silent: false });

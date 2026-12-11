@@ -414,7 +414,9 @@ export const TelemetryMetricGrid = memo(function TelemetryMetricGrid({
             <span>{tokens.unlimited ? "Unlimited" : "Credits"}</span>
             <span className="text-amber-700 font-bold truncate">
               {tokens.unlimited
-                ? "Pro"
+                ? tokens.daysRemaining > 0
+                  ? `${tokens.daysRemaining}d Pro`
+                  : "Pro"
                 : tokens.premium > 0
                   ? `${tokens.premium} Paid`
                   : "Free"}
@@ -431,7 +433,8 @@ export const TelemetryMetricGrid = memo(function TelemetryMetricGrid({
             onClick={() => onNavigate("/pricing")}
             className="font-bold text-amber-700 hover:underline cursor-pointer shrink-0"
           >
-            Plans →
+            <span className="sm:hidden">Plans →</span>
+            <span className="hidden sm:inline">Plans &amp; Logs →</span>
           </button>
         </div>
       </div>

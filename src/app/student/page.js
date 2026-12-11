@@ -28,6 +28,10 @@ import SmilesViewer from "../../components/SmilesViewer";
 import { sanitizeSvg } from "../../lib/sanitizeSvg";
 import { analyzePaperMarks } from "../../lib/studioAlgorithms";
 import {
+  FREE_TIER_MAX_STUDENTS,
+  FREE_TIER_LIMIT_MESSAGE,
+} from "../../lib/billingEngine";
+import {
   isAnswerFilled,
   formatExamTime,
   stripSensitiveTestData,
@@ -1364,17 +1368,28 @@ function StudentPortalContent() {
         t = localTests.find((x) => x.code === codeUpper);
       }
 
-      // 🚀 SERVER-STRIPPED PAPER FETCH (Coalesced 10K+ LRU API)
+      // 🚀 SERVER-STRIPPED PAPER FETCH (Coalesced 10K+ LRU API + Live 10-Student Free-Tier Gate)
       if (!t) {
         try {
+          const optToken = auth.currentUser
+            ? await resolveTokenBounded(auth.currentUser, false, 3000).catch(() => "")
+            : "";
           const res = await fetch(
             `/api/exam/fetch?code=${encodeURIComponent(codeUpper)}`,
+            optToken ? { headers: { Authorization: `Bearer ${optToken}` } } : undefined,
           );
           const textRes = await res.text();
 
           try {
             const data = JSON.parse(textRes);
-            if (data.success && data.testObj) t = data.testObj;
+            if (data.success && data.testObj) {
+              t = data.testObj;
+            } else if (res.status === 403 && data?.message) {
+              if (isAutoJoin) setSysModal({ type: "error", msg: data.message });
+              else setJoinError(data.message);
+              setIsFetchingTest(false);
+              return;
+            }
           } catch {
             console.warn("API parse fallback triggered.");
           }
@@ -1643,7 +1658,7 @@ function StudentPortalContent() {
       const creatorUid = t.creatorUid;
       if (creatorUid && !isCreator) {
         const currentSubsCount = t.submissionCount || 0;
-        const FREE_TIER_LIMIT = 10;
+        const FREE_TIER_LIMIT = FREE_TIER_MAX_STUDENTS;
         const isTestFree = t.tokenType === "free" || !t.tokenType;
 
         if (isTestFree && currentSubsCount >= FREE_TIER_LIMIT) {
@@ -1666,8 +1681,7 @@ function StudentPortalContent() {
           }
 
           if (!isUnlimited) {
-            const limitMsg =
-              "This exam has reached its maximum free-tier limit of 10 students. The Examiner needs a Premium Token or an Unlimited Plan for higher intakes.";
+            const limitMsg = FREE_TIER_LIMIT_MESSAGE;
 
             if (isAutoJoin) {
               setSysModal({ type: "error", msg: limitMsg });
@@ -1844,7 +1858,19 @@ function StudentPortalContent() {
             body: JSON.stringify({ testId: activeTest.id }),
           }),
         )
-        .then((res) => (res.ok ? res.json() : null))
+        .then(async (res) => {
+          const data = await res.json().catch(() => null);
+          if (!res.ok && res.status === 403 && data?.code === "FREE_TIER_FULL") {
+            setActiveTest(null);
+            setJoinError(data.message || FREE_TIER_LIMIT_MESSAGE);
+            setSysModal({
+              type: "error",
+              msg: data.message || FREE_TIER_LIMIT_MESSAGE,
+            });
+            return null;
+          }
+          return res.ok ? data : null;
+        })
         .then((data) => {
           if (!data?.success || !Number.isFinite(Number(data.startedAt))) return;
           const clockOffset =

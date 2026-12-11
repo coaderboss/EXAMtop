@@ -32,6 +32,7 @@ import {
   broadcastAuthChange,
   useSilentRefreshHandler,
 } from '../lib/silentCache';
+import { resolveExaminerTokenState } from '../lib/billingEngine';
 
 const AuthContext = createContext();
 
@@ -93,26 +94,30 @@ export const AuthProvider = ({ children }) => {
     currentUidRef.current = currentUser?.uid || null;
   }, [currentUser]);
 
-  const buildSafeUser = useCallback((user, userData) => ({
-    uid: user.uid,
-    email: user.email,
-    photoURL: user.photoURL,
-    displayName:
-      userData?.legalName ||
-      userData?.name ||
-      user.displayName ||
-      (user.email ? user.email.split('@')[0] : 'User'),
-    role: userData?.role || 'student',
-    profileLocked: userData?.profileLocked || false,
-    rollNo: userData?.rollNo || null,
-    examinerId: userData?.examinerId || null,
-    college: userData?.college || '',
-    available_quota:
-      userData?.available_quota !== undefined ? userData.available_quota : 3,
-    free_tokens: userData?.free_tokens,
-    premium_tokens: userData?.premium_tokens,
-    is_unlimited: Boolean(userData?.is_unlimited || userData?.plan === 'unlimited'),
-  }), []);
+  const buildSafeUser = useCallback((user, userData) => {
+    const tokenState = resolveExaminerTokenState(userData);
+    return {
+      uid: user.uid,
+      email: user.email,
+      photoURL: user.photoURL,
+      displayName:
+        userData?.legalName ||
+        userData?.name ||
+        user.displayName ||
+        (user.email ? user.email.split('@')[0] : 'User'),
+      role: userData?.role || 'student',
+      profileLocked: userData?.profileLocked || false,
+      rollNo: userData?.rollNo || null,
+      examinerId: userData?.examinerId || null,
+      college: userData?.college || '',
+      available_quota: tokenState.totalTokens,
+      free_tokens: tokenState.freeTokens,
+      premium_tokens: tokenState.premiumTokens,
+      is_unlimited: tokenState.isUnlimited,
+      unlimited_expiry_date: userData?.unlimited_expiry_date || null,
+      plan: tokenState.isUnlimited ? 'unlimited' : userData?.plan || 'free',
+    };
+  }, []);
 
   const clearLocalAuthState = useCallback(() => {
     clearAuthSnapshot();

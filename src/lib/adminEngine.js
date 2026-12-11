@@ -4,6 +4,7 @@
  * Shared by `/api/admin/*` routes, modular UI tabs, and automated verification.
  */
 import { evaluatePasswordPolicy } from "./passwordPolicy.js";
+import { isUnlimitedPlanActive } from "./billingEngine.js";
 
 const DAY_MS = 86_400_000;
 
@@ -45,7 +46,13 @@ export function resolveTokenBuckets(user) {
   if (!user || typeof user !== "object") {
     return { freeTokens: 0, premiumTokens: 0, totalTokens: 0, isUnlimited: false };
   }
-  const isUnlimited = Boolean(user.isUnlimited || user.is_unlimited);
+  const isUnlimited = Boolean(
+    isUnlimitedPlanActive({
+      is_unlimited: Boolean(user.isUnlimited || user.is_unlimited),
+      plan: user.plan,
+      unlimited_expiry_date: user.unlimited_expiry_date,
+    }).active
+  );
   const legacy = Math.max(
     0,
     Math.floor(

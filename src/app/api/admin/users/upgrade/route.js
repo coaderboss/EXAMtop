@@ -8,6 +8,7 @@ import {
 } from "@/lib/authGuard";
 import { invalidateServerExamCache } from "@/lib/serverExamCache";
 import { resolveTokenBuckets } from "@/lib/adminEngine";
+import { resolveExaminerTokenState } from "@/lib/billingEngine";
 
 function generateTxnId() {
   return (
@@ -127,8 +128,9 @@ export async function POST(req) {
       }
 
       // Token credit/debit keeping free_tokens + premium_tokens + available_quota synced
-      let nextFree = buckets.freeTokens;
-      let nextPremium = buckets.premiumTokens + delta;
+      const tokenState = resolveExaminerTokenState(current);
+      let nextFree = tokenState.freeTokens;
+      let nextPremium = tokenState.premiumTokens + delta;
       if (nextPremium < 0) {
         nextFree = Math.max(0, nextFree + nextPremium);
         nextPremium = 0;
@@ -177,6 +179,7 @@ export async function POST(req) {
     }
 
     invalidateServerExamCache("admin_");
+    invalidateServerExamCache(`creator_plan:${targetUid}`);
 
     await writeAdminAuditLog({
       adminUid: authCheck.callerUid,

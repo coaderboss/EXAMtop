@@ -1,29 +1,61 @@
 // src/app/pricing/page.js
 "use client";
-import { useState, useEffect } from "react";
+import { Suspense, useState, useEffect, useCallback, useRef } from "react";
 import { useAuth } from "../../context/AuthContext";
-import { useRouter } from "next/navigation";
-import { database } from "../../lib/firebase";
-import { ref, get, update } from "firebase/database";
+import { useRouter, useSearchParams } from "next/navigation";
+import { AnimatePresence } from "framer-motion";
 import { authFetchJson } from "../../lib/authFetch";
-import jsPDF from "jspdf";
+import {
+  resolveExaminerTokenState,
+  formatBillingLogEntry,
+} from "../../lib/billingEngine";
+import { getSwrCache, setSwrCache } from "../../lib/silentCache";
+import PricingCommandHero from "../../components/pricing/PricingCommandHero";
+import PricingPlansGrid from "../../components/pricing/PricingPlansGrid";
+import PricingBillingLogs from "../../components/pricing/PricingBillingLogs";
+import PricingReceiptModal from "../../components/pricing/PricingReceiptModal";
 
-export default function PricingPage() {
+function PricingStudioContent() {
   const { currentUser, userRole, loading: authLoading } = useAuth();
   const router = useRouter();
+  const searchParams = useSearchParams();
+
+  const [activeView, setActiveView] = useState("plans"); // 'plans' | 'logs'
+  const [tokenState, setTokenState] = useState(() =>
+    resolveExaminerTokenState(currentUser),
+  );
+  const [logs, setLogs] = useState([]);
+  const [profileMeta, setProfileMeta] = useState({
+    name: currentUser?.displayName || "Examiner",
+    email: currentUser?.email || "",
+    examinerId: currentUser?.examinerId || null,
+  });
+
+  const [loadingLedger, setLoadingLedger] = useState(true);
+  const [isSyncing, setIsSyncing] = useState(false);
+  const [recoveredNotice, setRecoveredNotice] = useState("");
   const [isProcessingPayment, setIsProcessingPayment] = useState(false);
+
   const [sysAlert, setSysAlert] = useState(null);
+  const [canCloseModal, setCanCloseModal] = useState(true);
+  const closeCooldownRef = useRef(null);
+  const abortRef = useRef(null);
 
-  const [canCloseModal, setCanCloseModal] = useState(false);
+  const openAlert = useCallback((payload) => {
+    clearTimeout(closeCooldownRef.current);
+    setCanCloseModal(false);
+    setSysAlert(payload);
+    closeCooldownRef.current = setTimeout(() => {
+      setCanCloseModal(true);
+    }, 1500);
+  }, []);
 
-  // Popup aane par 1.5s ka timeout lagana
   useEffect(() => {
-    if (sysAlert) {
-      queueMicrotask(() => setCanCloseModal(false));
-      const timer = setTimeout(() => setCanCloseModal(true), 1500);
-      return () => clearTimeout(timer);
-    }
-  }, [sysAlert]);
+    return () => {
+      clearTimeout(closeCooldownRef.current);
+      abortRef.current?.abort();
+    };
+  }, []);
 
   useEffect(() => {
     if (
@@ -34,7 +66,103 @@ export default function PricingPage() {
     }
   }, [currentUser, userRole, authLoading, router]);
 
+  // Honor deep-link ?tab=logs cleanly without synchronous setState in effect
+  useEffect(() => {
+    const requestedTab = searchParams.get("tab");
+    if (requestedTab === "logs" || requestedTab === "plans") {
+      Promise.resolve().then(() => setActiveView(requestedTab));
+    }
+  }, [searchParams]);
+
+  const userUid = currentUser?.uid || null;
+
+  const fetchBillingSummary = useCallback(
+    async ({ reconcilePending = true, showRecoveryBanner = false } = {}) => {
+      if (!userUid) return;
+      abortRef.current?.abort();
+      const controller = new AbortController();
+      abortRef.current = controller;
+      setIsSyncing(true);
+
+      try {
+        const { res, data } = await authFetchJson(
+          "/api/billing/summary",
+          { reconcilePending },
+          { signal: controller.signal },
+        );
+
+        if (!res.ok || !data?.success) {
+          throw new Error(data?.error || "Could not refresh billing summary.");
+        }
+
+        if (data.tokenState) {
+          setTokenState(data.tokenState);
+        }
+        if (Array.isArray(data.logs)) {
+          setLogs(data.logs);
+        }
+        if (data.profileMeta) {
+          setProfileMeta(data.profileMeta);
+        }
+
+        setSwrCache(userUid, "pricing_billing_summary", {
+          tokenState: data.tokenState,
+          logs: Array.isArray(data.logs) ? data.logs : [],
+          profileMeta: data.profileMeta || null,
+        });
+
+        if (data.recoveredCount > 0) {
+          setRecoveredNotice(
+            `Recovered ${data.recoveredCount} pending Razorpay payment${
+              data.recoveredCount > 1 ? "s" : ""
+            } and credited your Premium account balance.`,
+          );
+        } else if (showRecoveryBanner) {
+          setRecoveredNotice("Account balance and payment logs are up to date.");
+        }
+      } catch (err) {
+        if (err?.name === "AbortError") return;
+        console.warn("Billing summary sync warning:", err?.message || err);
+      } finally {
+        if (abortRef.current === controller) {
+          setLoadingLedger(false);
+          setIsSyncing(false);
+        }
+      }
+    },
+    [userUid],
+  );
+
+  // Hydrate cached balance + fetch live authoritative server ledger
+  useEffect(() => {
+    if (!currentUser?.uid || (userRole !== "examiner" && userRole !== "admin")) {
+      return undefined;
+    }
+
+    let cancelled = false;
+    Promise.resolve().then(() => {
+      if (cancelled) return;
+      const cached = getSwrCache(currentUser.uid, "pricing_billing_summary");
+      if (cached?.tokenState) {
+        setTokenState(cached.tokenState);
+        if (Array.isArray(cached.logs)) setLogs(cached.logs);
+        if (cached.profileMeta) setProfileMeta(cached.profileMeta);
+        setLoadingLedger(false);
+      } else {
+        setTokenState(resolveExaminerTokenState(currentUser));
+      }
+      fetchBillingSummary({ reconcilePending: true });
+    });
+
+    return () => {
+      cancelled = true;
+    };
+  }, [currentUser, userRole, fetchBillingSummary]);
+
   const loadRazorpayScript = (src) => {
+    if (typeof window !== "undefined" && window.Razorpay) {
+      return Promise.resolve(true);
+    }
     return new Promise((resolve) => {
       const script = document.createElement("script");
       script.src = src;
@@ -44,170 +172,130 @@ export default function PricingPage() {
     });
   };
 
-  // PDF Receipt Generator
-  const downloadReceipt = (receiptData) => {
-    const doc = new jsPDF();
+  const handleSelectPlan = async (plan) => {
+    if (!plan || !currentUser?.uid || isProcessingPayment) return;
 
-    // Header
-    doc.setFontSize(24);
-    doc.setTextColor(24, 95, 165); // ExamiTop Blue
-    doc.text("ExamiTop", 20, 20);
-
-    doc.setFontSize(14);
-    doc.setTextColor(100, 100, 100);
-    doc.text("Payment Receipt", 20, 30);
-
-    // Line separator
-    doc.setDrawColor(200, 200, 200);
-    doc.line(20, 35, 190, 35);
-
-    // Customer & Invoice Details
-    doc.setFontSize(11);
-    doc.setTextColor(50, 50, 50);
-    doc.text(`Date: ${receiptData.date}`, 20, 45);
-    doc.text(`Transaction ID: ${receiptData.txId}`, 20, 52);
-    doc.text(
-      `Billed To: ${currentUser?.displayName || "ExamiTop User"}`,
-      20,
-      59,
-    );
-    doc.text(`Email: ${currentUser?.email || "N/A"}`, 20, 66);
-
-    // Table Header
-    doc.setFillColor(245, 245, 245);
-    doc.rect(20, 75, 170, 10, "F");
-    doc.setFontSize(12);
-    doc.setFont(undefined, "bold");
-    doc.text("Description", 25, 82);
-    doc.text("Amount", 160, 82);
-
-    // Table Content
-    doc.setFont(undefined, "normal");
-    doc.text(receiptData.planName, 25, 95);
-    doc.text(`Rs. ${receiptData.amount}`, 160, 95);
-
-    doc.line(20, 105, 190, 105);
-
-    // Total
-    doc.setFontSize(14);
-    doc.setFont(undefined, "bold");
-    doc.text("Total Paid:", 125, 115);
-    doc.setTextColor(16, 185, 129); // Emerald Green
-    doc.text(`Rs. ${receiptData.amount}`, 160, 115);
-
-    // Footer
-    doc.setFontSize(10);
-    doc.setTextColor(150, 150, 150);
-    doc.setFont(undefined, "normal");
-    doc.text("Thank you for choosing ExamiTop!", 20, 140);
-    doc.text("For support, contact: support.examitop@gmail.com", 20, 146);
-
-    // Save PDF
-    doc.save(`ExamiTop_Receipt_${receiptData.txId}.pdf`);
-  };
-
-  const handlePayment = async (
-    amount,
-    tokensToAdd,
-    makeUnlimited = false,
-    planName = "",
-  ) => {
     if (
       typeof window !== "undefined" &&
       localStorage.getItem("isOfflineMode") === "true"
     ) {
-      setSysAlert({
-        title: "Offline Mode",
-        msg: "Payments cannot be processed in offline mode.",
+      openAlert({
+        title: "Offline Mode Active",
+        msg: "Payments require an active internet connection.",
         type: "warning",
       });
       return;
     }
 
     setIsProcessingPayment(true);
+    setRecoveredNotice("");
 
     try {
-      // 1. Secure Plan Mapping mapping based on button clicked
-      const planId = planName === "Starter Pack" ? "starter_pack" : planName === "Growth Pack" ? "growth_pack" : "unlimited_vip";
-      
-      // 2. Fetch Secure Order ID from Backend (No 'amount' sent from client)
-      const { res: orderRes, data: orderData } = await authFetchJson("/api/razorpay", {
-        planId,
-        userId: currentUser.uid,
-      });
+      const { res: orderRes, data: orderData } = await authFetchJson(
+        "/api/razorpay",
+        {
+          planId: plan.id,
+          userId: currentUser.uid,
+        },
+      );
 
-      if (!orderRes.ok) throw new Error(orderData.error || "Failed to create order");
+      if (!orderRes.ok || !orderData?.id) {
+        throw new Error(orderData?.error || "Failed to initialize payment order.");
+      }
 
-      // 3. Load Razorpay Script
-      const res = await loadRazorpayScript(
+      const sdkLoaded = await loadRazorpayScript(
         "https://checkout.razorpay.com/v1/checkout.js",
       );
-      if (!res) {
-        setSysAlert({
-          title: "Network Error",
-          msg: "Failed to load payment gateway. Check your internet connection.",
+      if (!sdkLoaded || typeof window.Razorpay !== "function") {
+        openAlert({
+          title: "Gateway Unavailable",
+          msg: "Failed to load Razorpay Checkout. Check your network and retry.",
           type: "error",
         });
         setIsProcessingPayment(false);
         return;
       }
 
-      // 4. Open Payment Gateway
       const options = {
         key: process.env.NEXT_PUBLIC_RAZORPAY_KEY_ID,
-        amount: amount * 100, // Only for UI display in the Razorpay Modal
+        amount: plan.amountPaise,
         currency: "INR",
         name: "ExamiTop Engine",
-        description: planName,
+        description: plan.name,
         image: "/logo.png",
         order_id: orderData.id,
         handler: async function (response) {
           try {
-            // 🚨 ZERO-TRUST SECURITY: Send only signatures and IDs to backend. 
-            // The backend /api/verify will strictly credit the account using Firebase Admin.
-            const { data: verifyData } = await authFetchJson("/api/verify", {
-              razorpay_order_id: response.razorpay_order_id,
-              razorpay_payment_id: response.razorpay_payment_id,
-              razorpay_signature: response.razorpay_signature,
-              userId: currentUser.uid,
-              planId: planId,
-            });
+            const { res: verifyRes, data: verifyData } = await authFetchJson(
+              "/api/verify",
+              {
+                razorpay_order_id: response.razorpay_order_id,
+                razorpay_payment_id: response.razorpay_payment_id,
+                razorpay_signature: response.razorpay_signature,
+                userId: currentUser.uid,
+                planId: plan.id,
+              },
+            );
 
-            if (!verifyData.success) {
-              throw new Error("Security breach: Payment signature mismatch or backend rejection.");
+            if (!verifyRes.ok || !verifyData?.success) {
+              throw new Error(
+                verifyData?.error ||
+                  "Payment signature verification failed. Use Sync Payment if debited.",
+              );
             }
 
-            // SUCCESS! Account upgraded securely by backend.
-            setSysAlert({
-              title: "Payment Successful! 🎉",
-              msg: `Transaction ID: ${response.razorpay_payment_id}. Your account has been upgraded.`,
+            if (verifyData.tokenState) {
+              setTokenState(verifyData.tokenState);
+            }
+
+            const normalizedReceipt = formatBillingLogEntry(
+              verifyData.receipt || {
+                paymentId: response.razorpay_payment_id,
+                orderId: response.razorpay_order_id,
+                plan: plan.name,
+                amount: plan.amountInr,
+                tokensAdded: plan.tokens,
+                type: plan.isUnlimited ? "Subscription" : "Tokens",
+                date: new Date().toISOString(),
+              },
+            );
+
+            if (normalizedReceipt) {
+              setLogs((prev) => {
+                const filtered = prev.filter(
+                  (l) => l.txId !== normalizedReceipt.txId,
+                );
+                return [normalizedReceipt, ...filtered];
+              });
+            }
+
+            setIsProcessingPayment(false);
+            openAlert({
+              title: "Payment Verified & Credited!",
+              msg: `Transaction ID: ${response.razorpay_payment_id}. Your ${
+                plan.isUnlimited
+                  ? "1-Month Unlimited PRO plan is active."
+                  : `${plan.tokens} Premium Tokens have been credited.`
+              }`,
               type: "success",
-              receiptData: {
-                txId: response.razorpay_payment_id,
-                amount: amount,
-                planName: planName,
-                date: new Date().toLocaleDateString("en-IN", {
-                  day: "2-digit",
-                  month: "short",
-                  year: "numeric",
-                }),
-              },
-              action: () => {
-                window.location.href = "/tests";
-              },
+              receiptData: normalizedReceipt,
+              action: () => router.push("/tests"),
             });
-          } catch (error) {
-            console.error("Payment Handler Error:", error);
-            setSysAlert({
-              title: "Verification Error",
-              msg: "Payment verification failed. If money was deducted, contact support.",
+          } catch (err) {
+            console.error("Verify Handler Error:", err);
+            setIsProcessingPayment(false);
+            openAlert({
+              title: "Verification Needs Sync",
+              msg:
+                err?.message ||
+                "We could not confirm automatically. Tap Sync Payment above if money was debited.",
               type: "error",
             });
           }
         },
         prefill: {
-          name: currentUser?.displayName || "Educator",
-          email: currentUser?.email || "",
+          name: profileMeta.name || currentUser?.displayName || "Educator",
+          email: profileMeta.email || currentUser?.email || "",
         },
         theme: { color: "#185FA5" },
         modal: {
@@ -220,10 +308,10 @@ export default function PricingPage() {
       const paymentObject = new window.Razorpay(options);
       paymentObject.open();
     } catch (error) {
-      console.error(error);
-      setSysAlert({
-        title: "Transaction Failed",
-        msg: error.message || "Could not initialize secure payment. Try again later.",
+      console.error("Checkout Initialization Error:", error);
+      openAlert({
+        title: "Order Initialization Failed",
+        msg: error?.message || "Could not start secure checkout. Please retry.",
         type: "error",
       });
       setIsProcessingPayment(false);
@@ -232,476 +320,104 @@ export default function PricingPage() {
 
   if (authLoading || !currentUser) {
     return (
-      <div className="min-h-screen flex flex-col items-center justify-center bg-slate-50">
-        <div className="relative w-20 h-20 mb-6">
-          <div className="absolute inset-0 rounded-full border-4 border-slate-200"></div>
-          <div className="absolute inset-0 rounded-full border-4 border-[#185FA5] border-t-transparent animate-spin"></div>
-          <div className="absolute inset-0 flex items-center justify-center text-[#185FA5]">
-            <i className="ti ti-crown text-2xl"></i>
-          </div>
+      <div className="min-h-screen flex flex-col items-center justify-center bg-slate-50 px-4">
+        <div className="w-16 h-16 rounded-2xl bg-[#185FA5]/10 border border-[#185FA5]/20 flex items-center justify-center text-[#185FA5] text-3xl mb-4 animate-pulse">
+          <i className="ti ti-crown"></i>
         </div>
-        <h3 className="text-lg font-black text-slate-700 tracking-wide">
-          Loading Pro Plans...
-        </h3>
+        <h2 className="text-base sm:text-lg font-black text-slate-800 tracking-wide m-0">
+          Loading Billing &amp; Plans...
+        </h2>
       </div>
     );
   }
 
   return (
-    <div className="min-h-screen bg-slate-50 pb-20 animate-[fadeIn_0.4s_ease]">
-      <div className="bg-gradient-to-br from-[#185FA5] to-[#0A2E5C] pt-20 pb-32 px-4 relative overflow-hidden">
-        <div className="absolute inset-0 bg-[url('https://www.transparenttextures.com/patterns/cubes.png')] opacity-10"></div>
-        <div className="w-96 h-96 bg-blue-400/20 rounded-full absolute -top-20 -right-20 blur-3xl"></div>
-        <div className="w-72 h-72 bg-indigo-500/20 rounded-full absolute bottom-0 left-10 blur-3xl"></div>
+    <div className="min-h-screen bg-slate-50 pb-16 overflow-x-hidden">
+      <PricingCommandHero
+        tokenState={tokenState}
+        activeView={activeView}
+        logsCount={logs.length}
+        isSyncing={isSyncing}
+        recoveredNotice={recoveredNotice}
+        onSelectView={(v) => {
+          setActiveView(v);
+          router.replace(`/pricing?tab=${v}`, { scroll: false });
+        }}
+        onSyncBilling={() =>
+          fetchBillingSummary({ reconcilePending: true, showRecoveryBanner: true })
+        }
+        onGoVault={() => router.push("/tests")}
+      />
 
-        <div className="max-w-4xl mx-auto text-center relative z-10">
-          <div className="w-20 h-20 bg-white/10 backdrop-blur-md rounded-3xl border border-white/20 flex items-center justify-center text-5xl text-[#FAC775] shadow-lg mx-auto mb-6">
-            <i className="ti ti-crown"></i>
-          </div>
-          <h1 className="text-4xl md:text-5xl font-black text-white tracking-tight mb-4">
-            ExamiTop Pro Plans
-          </h1>
-          <p className="text-lg text-blue-100 font-medium max-w-2xl mx-auto">
-            Elevate your assessment capabilities. Secure, scalable, and built
-            for modern educators.
-          </p>
-        </div>
-      </div>
-
-      <div className="max-w-6xl mx-auto px-4 -mt-20 relative z-20">
-        <div className="bg-white rounded-2xl shadow-lg border border-slate-200 p-6 mb-8 max-w-2xl mx-auto flex flex-col sm:flex-row items-center justify-between gap-6 text-center sm:text-left">
-          <div>
-            <h3 className="text-xs font-extrabold text-slate-400 uppercase tracking-widest mb-2.5">
-              Your Current Balance
-            </h3>
-            {currentUser?.is_unlimited ? (
-              <div className="flex flex-col gap-1.5">
-                <div className="text-2xl font-black text-[#D4AF37] flex items-center gap-2 justify-center sm:justify-start filter drop-shadow-sm">
-                  <i className="ti ti-crown text-3xl"></i> PRO UNLIMITED ACTIVE
-                </div>
-                <div className="text-[11px] font-bold text-slate-400 uppercase tracking-widest">
-                  Infinite Test Creation & Unlimited Intakes
-                </div>
-              </div>
-            ) : (
-              <div className="flex flex-col gap-2">
-                <div className="text-3xl font-black text-slate-800 flex items-center gap-2 justify-center sm:justify-start leading-none">
-                  {currentUser?.free_tokens !== undefined 
-                    ? (currentUser.free_tokens + (currentUser.premium_tokens || 0)) 
-                    : (currentUser?.available_quota || 0)}
-                  <span className="text-sm text-slate-500 font-bold mt-1.5">
-                    Total Tokens
-                  </span>
-                </div>
-                <div className="flex items-center gap-2 justify-center sm:justify-start text-[11px] font-black uppercase tracking-widest mt-1">
-                  <span className="bg-slate-100 text-slate-600 px-2.5 py-1 rounded-md border border-slate-200 shadow-sm">
-                    Free: {currentUser?.free_tokens !== undefined 
-                      ? currentUser.free_tokens 
-                      : Math.min(3, currentUser?.available_quota || 0)}
-                  </span>
-                  <span className="bg-blue-50 text-blue-700 px-2.5 py-1 rounded-md border border-blue-200 shadow-sm flex items-center gap-1">
-                    <i className="ti ti-diamond text-blue-500"></i> Premium: {currentUser?.premium_tokens !== undefined 
-                      ? currentUser.premium_tokens 
-                      : Math.max(0, (currentUser?.available_quota || 0) - 3)}
-                  </span>
-                </div>
-              </div>
-            )}
-          </div>
-          <button
-            className="px-6 py-3.5 bg-[#185FA5] text-white font-bold rounded-xl shadow-md shadow-blue-600/20 hover:bg-[#0A2E5C] transition-colors flex items-center gap-2 w-full sm:w-auto justify-center active:scale-95 shrink-0"
-            onClick={() => router.push("/tests")}
-          >
-            <i className="ti ti-database text-lg"></i> Go to Vault
-          </button>
-        </div>
-
-        <div className="grid grid-cols-1 lg:grid-cols-3 gap-6 md:gap-8">
-          <div className="bg-white border-2 border-slate-200 rounded-3xl p-8 flex flex-col transition-all duration-300 ease-out hover:-translate-y-3 hover:shadow-[0_20px_40px_rgba(0,0,0,0.08)] hover:border-blue-400 group cursor-pointer relative">
-            <div className="w-14 h-14 bg-slate-50 rounded-2xl flex items-center justify-center text-slate-400 text-2xl mb-4 group-hover:text-blue-500 transition-colors border border-slate-100">
-              <i className="ti ti-rocket"></i>
-            </div>
-            <div className="text-sm font-black text-slate-400 uppercase tracking-widest mb-2">
-              Starter Pack
-            </div>
-            <div className="flex items-end gap-1 mb-2">
-              <div className="text-5xl font-black text-slate-800 leading-none">
-                ₹49
-              </div>
-              <div className="text-sm font-bold text-slate-400 mb-1">
-                / One-time
-              </div>
-            </div>
-            <p className="text-slate-500 text-sm font-medium mb-6 h-10">
-              Perfect for individual educators managing small batches.
-            </p>
-
-            <div className="bg-slate-50 rounded-xl p-4 mb-6 border border-slate-100">
-              <div className="text-lg font-black text-blue-600 mb-3 flex items-center gap-2">
-                <i className="ti ti-coin"></i> +10 Test Tokens
-              </div>
-              <ul className="text-sm text-slate-600 font-medium space-y-3">
-                <li className="flex items-center gap-2">
-                  <i className="ti ti-check text-blue-500 font-black"></i>{" "}
-                  Publish 10 Secure Exams
-                </li>
-                <li className="flex items-center gap-2">
-                  <i className="ti ti-check text-blue-500 font-black"></i> Full
-                  Anti-Cheat Proctoring
-                </li>
-                <li className="flex items-center gap-2">
-                  <i className="ti ti-check text-blue-500 font-black"></i>{" "}
-                  Access to all Analytics
-                </li>
-              </ul>
-            </div>
-
-            <button
-              disabled={isProcessingPayment}
-              onClick={() => handlePayment(49, 10, false, "Starter Pack")}
-              className="w-full mt-auto py-4 bg-slate-100 hover:bg-blue-600 hover:text-white text-slate-700 font-black text-[15px] rounded-xl transition-colors disabled:opacity-50"
-            >
-              Select Starter
-            </button>
-          </div>
-
-          <div className="bg-white border-2 border-[#185FA5] rounded-3xl p-8 flex flex-col relative transition-all duration-300 ease-out hover:-translate-y-3 hover:shadow-[0_20px_40px_rgba(24,95,165,0.15)] group cursor-pointer">
-            <div className="absolute -top-4 left-1/2 -translate-x-1/2 bg-[#185FA5] text-white text-[11px] font-black uppercase tracking-widest px-4 py-1.5 rounded-full shadow-md">
-              Most Popular
-            </div>
-            <div className="w-14 h-14 bg-blue-50 rounded-2xl flex items-center justify-center text-blue-600 text-2xl mb-4 border border-blue-100">
-              <i className="ti ti-flame"></i>
-            </div>
-            <div className="text-sm font-black text-blue-600 uppercase tracking-widest mb-2">
-              Growth Pack
-            </div>
-            <div className="flex items-end gap-1 mb-2">
-              <div className="text-5xl font-black text-[#185FA5] leading-none">
-                ₹99
-              </div>
-              <div className="text-sm font-bold text-blue-400 mb-1">
-                / One-time
-              </div>
-            </div>
-            <p className="text-slate-500 text-sm font-medium mb-6 h-10">
-              Best value for coaching centers and heavy test creators.
-            </p>
-
-            <div className="bg-blue-50/50 rounded-xl p-4 mb-6 border border-blue-100">
-              <div className="text-lg font-black text-emerald-600 mb-3 flex items-center gap-2">
-                <i className="ti ti-coins"></i> +30 Test Tokens
-              </div>
-              <ul className="text-sm text-slate-700 font-medium space-y-3">
-                <li className="flex items-center gap-2">
-                  <i className="ti ti-check text-[#185FA5] font-black"></i>{" "}
-                  Publish 30 Secure Exams
-                </li>
-                <li className="flex items-center gap-2">
-                  <i className="ti ti-check text-[#185FA5] font-black"></i>{" "}
-                  Unlimited Student Joins
-                </li>
-                <li className="flex items-center gap-2">
-                  <i className="ti ti-check text-[#185FA5] font-black"></i>{" "}
-                  Never Expires
-                </li>
-              </ul>
-            </div>
-
-            <button
-              disabled={isProcessingPayment}
-              onClick={() => handlePayment(99, 30, false, "Growth Pack")}
-              className="w-full mt-auto py-4 bg-[#185FA5] hover:bg-[#0A2E5C] text-white font-black text-[15px] rounded-xl shadow-lg shadow-blue-600/30 transition-colors disabled:opacity-50 flex items-center justify-center gap-2"
-            >
-              Select Growth <i className="ti ti-arrow-right"></i>
-            </button>
-          </div>
-
-          <div className="bg-gradient-to-b from-[#111827] to-[#020617] border-2 border-slate-800 rounded-3xl p-8 flex flex-col relative transition-all duration-300 ease-out hover:-translate-y-3 hover:shadow-[0_20px_40px_rgba(212,175,55,0.15)] hover:border-[#D4AF37] overflow-hidden group cursor-pointer">
-            <div className="absolute top-0 right-0 w-32 h-32 bg-[#D4AF37]/10 rounded-full blur-3xl pointer-events-none"></div>
-            <div className="w-14 h-14 bg-slate-800 rounded-2xl flex items-center justify-center text-[#D4AF37] text-2xl mb-4 border border-slate-700 group-hover:bg-[#D4AF37] group-hover:text-black transition-colors relative z-10">
-              <i className="ti ti-infinity"></i>
-            </div>
-            <div className="text-sm font-black text-[#D4AF37] uppercase tracking-widest mb-2 relative z-10 flex items-center justify-between">
-              <span>Unlimited VIP</span>
-              <span className="bg-rose-500 text-white text-[9px] px-2 py-1 rounded-full animate-pulse shadow-[0_0_10px_rgba(244,63,94,0.4)]">
-                60% OFF - LAUNCH OFFER
-              </span>
-            </div>
-            <div className="flex flex-col mb-2 relative z-10">
-              <div className="text-lg font-bold text-slate-500 line-through mb-0.5">
-                ₹499
-              </div>
-              <div className="flex items-end gap-1">
-                <div className="text-5xl font-black text-white leading-none">
-                  ₹199
-                </div>
-                <div className="text-sm font-bold text-slate-400 mb-1">
-                  / Year
-                </div>
-              </div>
-            </div>
-            <p className="text-slate-400 text-sm font-medium mb-6 h-10 relative z-10">
-              Freedom to create unrestricted tests for a whole year.
-            </p>
-
-            <div className="bg-slate-800/50 rounded-xl p-4 mb-6 border border-slate-700 relative z-10">
-              <div className="text-lg font-black text-[#D4AF37] mb-3 flex items-center gap-2">
-                <i className="ti ti-calendar-star"></i> 365 Days Access
-              </div>
-              <ul className="text-sm text-slate-300 font-medium space-y-3">
-                <li className="flex items-center gap-2">
-                  <i className="ti ti-check text-[#D4AF37] font-black"></i>{" "}
-                  Infinite Test Creation
-                </li>
-                <li className="flex items-center gap-2">
-                  <i className="ti ti-check text-[#D4AF37] font-black"></i> Zero
-                  Token Worries
-                </li>
-                <li className="flex items-center gap-2">
-                  <i className="ti ti-check text-[#D4AF37] font-black"></i> Full
-                  Platform Unlocked
-                </li>
-              </ul>
-            </div>
-
-            <button
-              disabled={isProcessingPayment}
-              onClick={() =>
-                handlePayment(199, 0, true, "1 Year Unlimited PRO")
+      <main className="max-w-5xl mx-auto px-3.5 sm:px-6 space-y-8">
+        <AnimatePresence mode="wait">
+          {activeView === "plans" ? (
+            <PricingPlansGrid
+              isProcessingPayment={isProcessingPayment}
+              onSelectPlan={handleSelectPlan}
+            />
+          ) : (
+            <PricingBillingLogs
+              logs={logs}
+              profileMeta={profileMeta}
+              loadingLogs={loadingLedger}
+              isSyncing={isSyncing}
+              onSyncBilling={() =>
+                fetchBillingSummary({
+                  reconcilePending: true,
+                  showRecoveryBanner: true,
+                })
               }
-              className="w-full mt-auto py-4 bg-slate-800 hover:bg-[#D4AF37] hover:text-black text-white font-black text-[15px] rounded-xl border border-slate-700 transition-colors disabled:opacity-50 relative z-10"
-            >
-              Go Unlimited
-            </button>
+              onJumpPlans={() => setActiveView("plans")}
+            />
+          )}
+        </AnimatePresence>
+
+        {/* Trust Bar */}
+        <footer className="pt-6 border-t border-slate-200 text-center space-y-3">
+          <div className="flex flex-wrap justify-center items-center gap-5 sm:gap-10 text-slate-600 text-xs sm:text-sm font-bold">
+            <span className="inline-flex items-center gap-1.5">
+              <i className="ti ti-shield-check text-emerald-600 text-lg"></i>
+              256-bit HMAC Verification
+            </span>
+            <span className="inline-flex items-center gap-1.5">
+              <i className="ti ti-receipt text-[#185FA5] text-lg"></i>
+              Instant PDF Invoices
+            </span>
+            <span className="inline-flex items-center gap-1.5">
+              <i className="ti ti-refresh text-amber-600 text-lg"></i>
+              Auto UPI Recovery
+            </span>
           </div>
-        </div>
-
-        {/* PREMIUM COMPARISON TABLE */}
-        <div className="mt-16 bg-white border border-slate-200 rounded-[32px] p-6 md:p-10 shadow-lg relative overflow-hidden">
-          <div className="absolute top-0 right-0 w-64 h-64 bg-[#185FA5]/5 rounded-full blur-3xl pointer-events-none"></div>
-
-          <div className="text-center mb-10 relative z-10">
-            <h3 className="text-2xl md:text-3xl font-black text-slate-800 tracking-tight mb-3">
-              Compare Plans & Limits
-            </h3>
-            <p className="text-slate-500 font-medium max-w-xl mx-auto">
-              See exactly what you get with each tier. Upgrade to remove the
-              10-student limit and unlock unrestricted access.
-            </p>
-          </div>
-
-          <div className="overflow-x-auto custom-scrollbar pb-4 relative z-10">
-            <table className="w-full min-w-[800px] text-left border-collapse">
-              <thead>
-                <tr className="border-b-2 border-slate-100">
-                  <th className="p-5 font-extrabold text-slate-400 uppercase tracking-widest text-sm w-1/4">
-                    Features
-                  </th>
-                  <th className="p-5 font-black text-slate-600 text-base text-center bg-slate-50 rounded-t-2xl border-x border-t border-slate-100">
-                    Welcome (Free)
-                  </th>
-                  <th className="p-5 font-black text-blue-600 text-base text-center bg-blue-50/30 rounded-t-2xl border-x border-t border-blue-50">
-                    Starter
-                  </th>
-                  <th className="p-5 font-black text-[#185FA5] text-base text-center bg-blue-50/50 rounded-t-2xl border-x border-t border-blue-100">
-                    Growth
-                  </th>
-                  <th className="p-5 font-black text-[#D4AF37] text-base text-center bg-slate-900 rounded-t-2xl border-x border-t border-slate-800">
-                    Unlimited VIP
-                  </th>
-                </tr>
-              </thead>
-              <tbody className="divide-y divide-slate-100 text-[15px] font-bold text-slate-700">
-                {/* Row 1: Tokens */}
-                <tr className="hover:bg-slate-50/50 transition-colors">
-                  <td className="p-5 flex items-center gap-2.5">
-                    <i className="ti ti-coins text-xl text-slate-400"></i> Test
-                    Tokens
-                  </td>
-                  <td className="p-5 text-center bg-slate-50 border-x border-slate-100">
-                    3 Tokens
-                  </td>
-                  <td className="p-5 text-center bg-blue-50/30 text-blue-600 border-x border-blue-50">
-                    10 Tokens
-                  </td>
-                  <td className="p-5 text-center bg-blue-50/50 text-[#185FA5] border-x border-blue-100">
-                    30 Tokens
-                  </td>
-                  <td className="p-5 text-center bg-slate-900 text-[#D4AF37] border-x border-slate-800">
-                    <i className="ti ti-infinity text-xl align-middle"></i>{" "}
-                    Infinite
-                  </td>
-                </tr>
-
-                {/* Row 2: Student Limit */}
-                <tr className="hover:bg-slate-50/50 transition-colors">
-                  <td className="p-5 flex items-center gap-2.5">
-                    <i className="ti ti-users text-xl text-slate-400"></i>{" "}
-                    Students per Exam
-                  </td>
-                  <td className="p-5 text-center bg-slate-50 border-x border-slate-100">
-                    <span className="bg-rose-100 text-rose-600 px-3 py-1 rounded-full text-xs font-black uppercase tracking-widest border border-rose-200">
-                      Max 10
-                    </span>
-                  </td>
-                  <td className="p-5 text-center bg-blue-50/30 text-emerald-600 border-x border-blue-50">
-                    Unlimited
-                  </td>
-                  <td className="p-5 text-center bg-blue-50/50 text-emerald-600 border-x border-blue-100">
-                    Unlimited
-                  </td>
-                  <td className="p-5 text-center bg-slate-900 text-emerald-400 border-x border-slate-800">
-                    Unlimited
-                  </td>
-                </tr>
-
-                {/* Row 3: Proctoring */}
-                <tr className="hover:bg-slate-50/50 transition-colors">
-                  <td className="p-5 flex items-center gap-2.5">
-                    <i className="ti ti-shield-lock text-xl text-slate-400"></i>{" "}
-                    Anti-Cheat AI
-                  </td>
-                  <td className="p-5 text-center bg-slate-50 border-x border-slate-100">
-                    <i className="ti ti-check text-emerald-500 text-2xl align-middle"></i>
-                  </td>
-                  <td className="p-5 text-center bg-blue-50/30 border-x border-blue-50">
-                    <i className="ti ti-check text-emerald-500 text-2xl align-middle"></i>
-                  </td>
-                  <td className="p-5 text-center bg-blue-50/50 border-x border-blue-100">
-                    <i className="ti ti-check text-emerald-500 text-2xl align-middle"></i>
-                  </td>
-                  <td className="p-5 text-center bg-slate-900 border-x border-slate-800">
-                    <i className="ti ti-check text-emerald-400 text-2xl align-middle"></i>
-                  </td>
-                </tr>
-
-                {/* Row 4: Analytics */}
-                <tr className="hover:bg-slate-50/50 transition-colors">
-                  <td className="p-5 flex items-center gap-2.5">
-                    <i className="ti ti-chart-pie text-xl text-slate-400"></i>{" "}
-                    Advanced Analytics
-                  </td>
-                  <td className="p-5 text-center bg-slate-50 border-x border-slate-100">
-                    <i className="ti ti-check text-emerald-500 text-2xl align-middle"></i>
-                  </td>
-                  <td className="p-5 text-center bg-blue-50/30 border-x border-blue-50">
-                    <i className="ti ti-check text-emerald-500 text-2xl align-middle"></i>
-                  </td>
-                  <td className="p-5 text-center bg-blue-50/50 border-x border-blue-100">
-                    <i className="ti ti-check text-emerald-500 text-2xl align-middle"></i>
-                  </td>
-                  <td className="p-5 text-center bg-slate-900 border-x border-slate-800">
-                    <i className="ti ti-check text-emerald-400 text-2xl align-middle"></i>
-                  </td>
-                </tr>
-
-                {/* Row 5: Validity */}
-                <tr className="hover:bg-slate-50/50 transition-colors">
-                  <td className="p-5 flex items-center gap-2.5">
-                    <i className="ti ti-calendar-star text-xl text-slate-400"></i>{" "}
-                    Plan Validity
-                  </td>
-                  <td className="p-5 text-center bg-slate-50 rounded-b-2xl border-x border-b border-slate-100">
-                    Lifetime
-                  </td>
-                  <td className="p-5 text-center bg-blue-50/30 rounded-b-2xl border-x border-b border-blue-50">
-                    Lifetime
-                  </td>
-                  <td className="p-5 text-center bg-blue-50/50 rounded-b-2xl border-x border-b border-blue-100">
-                    Lifetime
-                  </td>
-                  <td className="p-5 text-center bg-slate-900 text-white rounded-b-2xl border-x border-b border-slate-800">
-                    365 Days
-                  </td>
-                </tr>
-              </tbody>
-            </table>
-          </div>
-        </div>
-
-        <div className="mt-12 text-center border-t border-slate-200 pt-8 max-w-4xl mx-auto">
-          <div className="flex flex-wrap justify-center items-center gap-6 md:gap-12 mb-6 opacity-60 grayscale">
-            <div className="flex items-center gap-2 font-black text-slate-800 text-lg">
-              <i className="ti ti-shield-check text-2xl"></i> 256-bit Encryption
-            </div>
-            <div className="flex items-center gap-2 font-black text-slate-800 text-lg">
-              <i className="ti ti-cloud-lock text-2xl"></i> Cloud Backups
-            </div>
-            <div className="flex items-center gap-2 font-black text-slate-800 text-lg">
-              <i className="ti ti-headset text-2xl"></i> 24/7 Support
-            </div>
-          </div>
-          <p className="text-sm font-bold text-slate-400 flex items-center justify-center gap-2">
-            {isProcessingPayment ? (
-              <>
-                <i className="ti ti-loader animate-spin text-blue-500 text-lg"></i>{" "}
-                Processing Secure Payment...
-              </>
-            ) : (
-              <>
-                <i className="ti ti-lock text-lg"></i> End-to-end encrypted by
-                Razorpay
-              </>
-            )}
+          <p className="text-xs font-semibold text-slate-400 m-0">
+            {isProcessingPayment
+              ? "Opening encrypted Razorpay Checkout..."
+              : "End-to-end verified by Razorpay & ExamiTop Ledger"}
           </p>
-        </div>
-      </div>
+        </footer>
+      </main>
 
-      {/* Alert Modal */}
-      {sysAlert && (
-        <div
-          className="fixed inset-0 flex items-center justify-center p-4 z-[99999] bg-slate-900/60 backdrop-blur-sm"
-          onClick={(e) => {
-            // Drag Prevention & Timeout Logic:
-            // e.target === e.currentTarget check karta hai ki click sirf bahar (blank screen) hua hai, modal ke andar nahi
-            if (canCloseModal && e.target === e.currentTarget) {
-              if (sysAlert.action) sysAlert.action();
-              setSysAlert(null);
-            }
-          }}
-        >
-          <div className="bg-white w-full max-w-md rounded-3xl p-8 text-center shadow-2xl animate-[popIn_0.3s_ease] border border-slate-100">
-            <div
-              className={`w-20 h-20 rounded-full flex items-center justify-center text-4xl mx-auto mb-6 shadow-inner ${sysAlert.type === "success" ? "bg-emerald-50 text-emerald-500 border border-emerald-100" : sysAlert.type === "error" ? "bg-rose-50 text-rose-500 border border-rose-100" : "bg-amber-50 text-amber-500 border border-amber-100"}`}
-            >
-              <i
-                className={`ti ${sysAlert.type === "success" ? "ti-check" : sysAlert.type === "error" ? "ti-x" : "ti-alert-triangle"}`}
-              ></i>
-            </div>
-            <h3 className="text-2xl font-black text-slate-800 mb-3 tracking-tight">
-              {sysAlert.title}
-            </h3>
-            <p className="text-[15px] text-slate-500 mb-8 font-medium leading-relaxed">
-              {sysAlert.msg}
-            </p>
-
-            {/* Modal Buttons (Receipt & Acknowledge) */}
-            <div className="flex flex-col gap-3">
-              {sysAlert.type === "success" && sysAlert.receiptData && (
-                <button
-                  className="w-full py-3.5 text-[#185FA5] font-black text-base rounded-xl border-2 border-[#185FA5] hover:bg-blue-50 transition-colors flex items-center justify-center gap-2"
-                  onClick={() => downloadReceipt(sysAlert.receiptData)}
-                >
-                  <i className="ti ti-file-download text-xl"></i> Download
-                  Receipt
-                </button>
-              )}
-
-              <button
-                className={`w-full py-4 text-white font-black text-base rounded-xl transition-transform active:scale-95 shadow-md ${sysAlert.type === "success" ? "bg-emerald-500 hover:bg-emerald-600 shadow-emerald-500/20" : sysAlert.type === "error" ? "bg-rose-500 hover:bg-rose-600 shadow-rose-500/20" : "bg-[#185FA5] hover:bg-blue-700 shadow-blue-600/20"}`}
-                onClick={() => {
-                  if (sysAlert.action) sysAlert.action();
-                  setSysAlert(null);
-                }}
-              >
-                {sysAlert.type === "success"
-                  ? "Continue to Vault"
-                  : "Acknowledge"}
-              </button>
-            </div>
-          </div>
-        </div>
-      )}
+      <PricingReceiptModal
+        sysAlert={sysAlert}
+        profileMeta={profileMeta}
+        canCloseModal={canCloseModal}
+        onViewLogs={() => setActiveView("logs")}
+        onClose={() => setSysAlert(null)}
+      />
     </div>
+  );
+}
+
+export default function PricingPage() {
+  return (
+    <Suspense
+      fallback={
+        <div className="min-h-screen flex items-center justify-center bg-slate-50">
+          <div className="w-12 h-12 rounded-2xl border-2 border-[#185FA5] border-t-transparent animate-spin" />
+        </div>
+      }
+    >
+      <PricingStudioContent />
+    </Suspense>
   );
 }
