@@ -1368,11 +1368,12 @@ function StudentPortalContent() {
         t = localTests.find((x) => x.code === codeUpper);
       }
 
-      // 🚀 SERVER-STRIPPED PAPER FETCH (Coalesced 10K+ LRU API + Live 10-Student Free-Tier Gate)
+      // 🚀 SERVER-STRIPPED PAPER FETCH (Auth-Verified, Coalesced 10K+ LRU API + Live Gates)
       if (!t) {
         try {
-          const optToken = auth.currentUser
-            ? await resolveTokenBounded(auth.currentUser, false, 3000).catch(() => "")
+          const tokenSource = activeUser || auth.currentUser;
+          const optToken = tokenSource
+            ? await resolveTokenBounded(tokenSource, false, 3000).catch(() => "")
             : "";
           const res = await fetch(
             `/api/exam/fetch?code=${encodeURIComponent(codeUpper)}`,
@@ -1384,7 +1385,7 @@ function StudentPortalContent() {
             const data = JSON.parse(textRes);
             if (data.success && data.testObj) {
               t = data.testObj;
-            } else if (res.status === 403 && data?.message) {
+            } else if ((res.status === 403 || res.status === 401 || res.status === 429) && data?.message) {
               if (isAutoJoin) setSysModal({ type: "error", msg: data.message });
               else setJoinError(data.message);
               setIsFetchingTest(false);
@@ -1572,32 +1573,12 @@ function StudentPortalContent() {
           return;
         }
       }
-      // PHASE 3: Frontend Bouncer (STRICT O(1) LOCKOUT)
-      let existingSub = false;
-      const safeUserKey = currentUser?.uid || "nouid";
+      // PHASE 3: Server-Resolved Submission Lockout & Local Fallback
+      let existingSub = Boolean(t.alreadySubmitted);
+      const safeUserKey = currentUser?.uid || activeUser?.uid || "nouid";
       const safeEmail = currentUser?.email?.toLowerCase() || "";
 
-      // 1. Direct Personal Index Check (100% Accurate)
-      const userSubRef = await get(
-        ref(database, `user_submissions/${safeUserKey}/${t.id}`),
-      );
-      if (userSubRef.exists()) {
-        // 🛡️ REATTEMPT AUTO-DETECTION: Check if master submission was deleted by Admin/Examiner
-        const masterSubRef = await get(
-          ref(database, `test_submissions/${t.id}/submissions/${safeUserKey}`),
-        );
-        if (masterSubRef.exists()) {
-          existingSub = true;
-        } else {
-          // Master record was deleted by Admin/Examiner! Auto-grant reattempt & clean up stale receipt
-          existingSub = false;
-          remove(
-            ref(database, `user_submissions/${safeUserKey}/${t.id}`),
-          ).catch(() => {});
-        }
-      }
-
-      // 2. Deep Legacy Array Check (Agar index corrupt ho toh backup)
+      // Deep Legacy Array Check (local demo or legacy fallback only)
       if (!existingSub && t.submissions) {
         const legacySubs = Array.isArray(t.submissions)
           ? t.submissions
@@ -1625,72 +1606,23 @@ function StudentPortalContent() {
         return;
       }
 
-      // Skip O(N^2) collision query when roll number is blank / N/A
-      if (safeRoll && safeRoll !== "n/a") {
-        let isAlreadyLive = false;
-        const dupQuery = query(
-          ref(database, `live_sessions/${t.id}`),
-          orderByChild("roll"),
-          equalTo(safeRoll),
-        );
-
-        const liveSnap = await get(dupQuery);
-        if (liveSnap.exists()) {
-          const liveData = liveSnap.val() || {};
-          isAlreadyLive = Object.values(liveData).some(
-            (session) =>
-              (session?.name || "").trim().toLowerCase() ===
-              safeName.toLowerCase(),
-          );
-
-          if (isAlreadyLive && !detectedDraftStr && !isCreator) {
-            const msg =
-              "Multiple Device Detected: You are already active in this exam on another device or tab.";
-            if (isAutoJoin) setSysModal({ type: "error", msg });
-            else setJoinError(msg);
-            setIsFetchingTest(false);
-            return;
-          }
-        }
-      }
-
-      // 🛡️ THE BULLETPROOF TIER BOUNCER LOGIC (Uses server-cached flag first to avoid 10K RTDB user reads)
+      // 🛡️ THE BULLETPROOF TIER BOUNCER LOGIC (Uses server-resolved `creatorIsUnlimited`)
       const creatorUid = t.creatorUid;
       if (creatorUid && !isCreator) {
         const currentSubsCount = t.submissionCount || 0;
         const FREE_TIER_LIMIT = FREE_TIER_MAX_STUDENTS;
         const isTestFree = t.tokenType === "free" || !t.tokenType;
 
-        if (isTestFree && currentSubsCount >= FREE_TIER_LIMIT) {
-          let isUnlimited = Boolean(t.creatorIsUnlimited);
-          if (t.creatorIsUnlimited === undefined) {
-            try {
-              const creatorSnap = await get(ref(database, `users/${creatorUid}`));
-              if (creatorSnap.exists()) {
-                const creatorData = creatorSnap.val();
-                isUnlimited =
-                  creatorData.is_unlimited === true ||
-                  creatorData.plan === "unlimited";
-              }
-            } catch (tierErr) {
-              console.warn(
-                "Creator quota check bypassed at security boundary:",
-                tierErr,
-              );
-            }
-          }
+        if (isTestFree && currentSubsCount >= FREE_TIER_LIMIT && !t.creatorIsUnlimited) {
+          const limitMsg = FREE_TIER_LIMIT_MESSAGE;
 
-          if (!isUnlimited) {
-            const limitMsg = FREE_TIER_LIMIT_MESSAGE;
-
-            if (isAutoJoin) {
-              setSysModal({ type: "error", msg: limitMsg });
-            } else {
-              setJoinError(limitMsg);
-            }
-            setIsFetchingTest(false);
-            return;
+          if (isAutoJoin) {
+            setSysModal({ type: "error", msg: limitMsg });
+          } else {
+            setJoinError(limitMsg);
           }
+          setIsFetchingTest(false);
+          return;
         }
       }
 
@@ -1855,17 +1787,23 @@ function StudentPortalContent() {
               "Content-Type": "application/json",
               Authorization: `Bearer ${token}`,
             },
-            body: JSON.stringify({ testId: activeTest.id }),
+            body: JSON.stringify({
+              testId: activeTest.id,
+              roll: roll || "",
+              name: name || "",
+              hasLocalDraft: Boolean(draftToResume),
+            }),
           }),
         )
         .then(async (res) => {
           const data = await res.json().catch(() => null);
-          if (!res.ok && res.status === 403 && data?.code === "FREE_TIER_FULL") {
+          if (!res.ok && (res.status === 403 || res.status === 409) && data?.message) {
             setActiveTest(null);
-            setJoinError(data.message || FREE_TIER_LIMIT_MESSAGE);
+            setStep("join");
+            setJoinError(data.message);
             setSysModal({
               type: "error",
-              msg: data.message || FREE_TIER_LIMIT_MESSAGE,
+              msg: data.message,
             });
             return null;
           }

@@ -14,6 +14,7 @@ import {
 } from "../../../../lib/billingEngine";
 import {
   getRazorpayClient,
+  ensureRazorpayPaymentCaptured,
   settleVerifiedPayment,
 } from "../../../../lib/razorpayServer";
 
@@ -52,17 +53,25 @@ async function reconcilePendingOrders(callerUid) {
         if (!plan) continue;
         const paymentsResp = await razorpay.orders.fetchPayments(ord.orderId);
         const items = Array.isArray(paymentsResp?.items) ? paymentsResp.items : [];
-        const captured = items.find(
+        const candidatePayment = items.find(
           (p) =>
             p &&
             (p.status === "captured" || p.status === "authorized") &&
-            Number(p.amount) === plan.amountPaise,
+            Number(p.amount) === plan.amountPaise &&
+            String(p.currency || "").toUpperCase() === "INR",
         );
-        if (captured?.id && isValidFirebaseKey(captured.id)) {
+        if (candidatePayment?.id && isValidFirebaseKey(candidatePayment.id)) {
+          const capCheck = await ensureRazorpayPaymentCaptured(
+            razorpay,
+            candidatePayment,
+            plan.amountPaise,
+            "INR",
+          );
+          if (!capCheck.ok) continue;
           const settled = await settleVerifiedPayment({
             userId: callerUid,
             planId: plan.id,
-            paymentId: captured.id,
+            paymentId: candidatePayment.id,
             orderId: ord.orderId,
             source: "Auto Recovery Sync",
           });

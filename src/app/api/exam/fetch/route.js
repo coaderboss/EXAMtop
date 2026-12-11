@@ -1,6 +1,7 @@
 import { NextResponse } from "next/server";
 import { adminDb } from "../../../../lib/firebaseAdmin";
-import { verifyCaller } from "../../../../lib/authGuard";
+import { verifyCaller, extractClientIp } from "../../../../lib/authGuard";
+import { SlidingWindowRateLimiter } from "../../../../lib/authBootstrapEngine";
 import {
   coalesceCachedFetch,
   getClientIp,
@@ -12,8 +13,53 @@ import {
   evaluateFreeTierCapacity,
   isUnlimitedPlanActive,
 } from "../../../../lib/billingEngine";
+import { evaluateExamAccessWindow } from "../../../../lib/examEngine";
 
 export const dynamic = "force-dynamic";
+
+const examFetchGetLimiter = new SlidingWindowRateLimiter({
+  maxKeys: 4096,
+  maxRequests: 60,
+  windowMs: 60_000,
+});
+const examFetchPostLimiter = new SlidingWindowRateLimiter({
+  maxKeys: 4096,
+  maxRequests: 30,
+  windowMs: 60_000,
+});
+
+async function resolveIsCallerAdmin(callerUid) {
+  if (!callerUid || !adminDb) return false;
+  try {
+    const roleSnap = await adminDb.ref(`users/${callerUid}/role`).once("value");
+    return roleSnap.exists() && roleSnap.val() === "admin";
+  } catch {
+    return false;
+  }
+}
+
+async function checkCandidateAlreadySubmitted({ testMeta, callerUid }) {
+  if (!testMeta?.id || !callerUid || !adminDb) return false;
+  if (callerUid === testMeta.creatorUid || callerUid === testMeta.uid) {
+    return false;
+  }
+  const testId = String(testMeta.id);
+  try {
+    const [masterSnap, userSubSnap] = await Promise.all([
+      adminDb.ref(`test_submissions/${testId}/submissions/${callerUid}`).once("value"),
+      adminDb.ref(`user_submissions/${callerUid}/${testId}`).once("value"),
+    ]);
+    if (masterSnap.exists()) return true;
+    if (userSubSnap.exists()) {
+      // Master submission was purged by Examiner/Admin — heal stale receipt atomically
+      adminDb.ref(`user_submissions/${callerUid}/${testId}`).remove().catch(() => {});
+      return false;
+    }
+    return false;
+  } catch {
+    return false;
+  }
+}
 
 async function resolveCreatorUnlimitedActive(creatorUid) {
   if (!creatorUid || !adminDb) return false;
@@ -109,8 +155,24 @@ export async function POST(req) {
       );
     }
 
+    const postRate = examFetchPostLimiter.consume(
+      `exam_start:${authResult.callerUid}:${extractClientIp(req)}`,
+    );
+    if (!postRate.allowed) {
+      return NextResponse.json(
+        {
+          success: false,
+          message: `Too many exam start attempts. Retry in ${postRate.retryAfterSec}s.`,
+        },
+        { status: 429, headers: { "Retry-After": String(postRate.retryAfterSec) } },
+      );
+    }
+
     const body = await req.json().catch(() => null);
     const testId = body?.testId ? String(body.testId).trim() : "";
+    const roll = body?.roll ? String(body.roll).trim().toLowerCase() : "";
+    const candidateName = body?.name ? String(body.name).trim().toLowerCase() : "";
+    const hasLocalDraft = Boolean(body?.hasLocalDraft);
     if (!testId || /[.#$[\]/]/.test(testId)) {
       return NextResponse.json(
         { success: false, message: "Valid testId is required." },
@@ -133,6 +195,59 @@ export async function POST(req) {
     }
 
     if (testMeta) {
+      let windowCheck = evaluateExamAccessWindow(testMeta, {
+        callerUid: authResult.callerUid,
+        allowExpiredDraft: hasLocalDraft,
+      });
+      if (!windowCheck.allowed) {
+        const isAdmin = await resolveIsCallerAdmin(authResult.callerUid);
+        if (isAdmin) {
+          windowCheck = evaluateExamAccessWindow(testMeta, {
+            callerUid: authResult.callerUid,
+            isAdmin: true,
+            allowExpiredDraft: hasLocalDraft,
+          });
+        }
+      }
+      if (!windowCheck.allowed) {
+        return NextResponse.json(
+          {
+            success: false,
+            code: windowCheck.code || "EXAM_UNAVAILABLE",
+            message: windowCheck.message,
+          },
+          { status: windowCheck.status || 403 },
+        );
+      }
+
+      // Server-side multi-device session lock (replaces client live_sessions roll query)
+      if (!windowCheck.isPrivileged && !hasLocalDraft && roll && roll !== "n/a" && candidateName) {
+        const liveSnap = await adminDb
+          .ref(`live_sessions/${testId}`)
+          .orderByChild("roll")
+          .equalTo(roll)
+          .once("value")
+          .catch(() => null);
+        if (liveSnap?.exists()) {
+          const entries = Object.entries(liveSnap.val() || {});
+          const activeConflict = entries.some(([liveUid, sess]) => {
+            if (!sess || liveUid === authResult.callerUid) return false;
+            return String(sess.name || "").trim().toLowerCase() === candidateName;
+          });
+          if (activeConflict) {
+            return NextResponse.json(
+              {
+                success: false,
+                code: "MULTIPLE_DEVICE",
+                message:
+                  "Multiple Device Detected: You are already active in this exam on another device or tab.",
+              },
+              { status: 409 },
+            );
+          }
+        }
+      }
+
       const seatCheck = await checkExamFreeTierSeat({
         testMeta,
         callerUid: authResult.callerUid,
@@ -182,7 +297,28 @@ export async function GET(req) {
         { status: 500 },
       );
     }
+
+    const authResult = await verifyCaller(req);
+    if (!authResult.authorized) {
+      return NextResponse.json(
+        { success: false, message: authResult.message || "Unauthorized" },
+        { status: authResult.status || 401 },
+      );
+    }
+    const callerUid = String(authResult.callerUid || "").trim();
+
     const clientIp = getClientIp(req);
+    const getRate = examFetchGetLimiter.consume(`exam_get:${callerUid}:${clientIp}`);
+    if (!getRate.allowed) {
+      return NextResponse.json(
+        {
+          success: false,
+          message: `Too many exam lookup attempts. Retry in ${getRate.retryAfterSec}s.`,
+        },
+        { status: 429, headers: { "Retry-After": String(getRate.retryAfterSec) } },
+      );
+    }
+
     if (isInvalidCodeRateLimited(clientIp, 30)) {
       return NextResponse.json(
         {
@@ -339,18 +475,41 @@ export async function GET(req) {
       );
     }
 
-    // Real-time 10-student free-tier gate evaluated OUTSIDE 15s paper cache
-    let optionalCallerUid = "";
-    if (req.headers.get("authorization")?.startsWith("Bearer ")) {
-      const optAuth = await verifyCaller(req).catch(() => null);
-      if (optAuth?.authorized && optAuth.callerUid) {
-        optionalCallerUid = optAuth.callerUid;
+    // Real-time Access Schedule, Pause, Already-Submitted & 10-Student Cap checked OUTSIDE 15s cache
+    let accessCheck = evaluateExamAccessWindow(safeTestObj, {
+      callerUid,
+    });
+    if (!accessCheck.allowed) {
+      const isAdmin = await resolveIsCallerAdmin(callerUid);
+      if (isAdmin) {
+        accessCheck = evaluateExamAccessWindow(safeTestObj, {
+          callerUid,
+          isAdmin: true,
+        });
       }
     }
-    const entrySeatCheck = await checkExamFreeTierSeat({
-      testMeta: safeTestObj,
-      callerUid: optionalCallerUid,
-    });
+    if (!accessCheck.allowed) {
+      return NextResponse.json(
+        {
+          success: false,
+          code: accessCheck.code || "EXAM_UNAVAILABLE",
+          message: accessCheck.message,
+        },
+        { status: accessCheck.status || 403, headers: { "Cache-Control": "no-store" } },
+      );
+    }
+
+    const [entrySeatCheck, alreadySubmitted] = await Promise.all([
+      checkExamFreeTierSeat({
+        testMeta: safeTestObj,
+        callerUid,
+      }),
+      checkCandidateAlreadySubmitted({
+        testMeta: safeTestObj,
+        callerUid,
+      }),
+    ]);
+
     if (!entrySeatCheck.allowed) {
       return NextResponse.json(
         {
@@ -363,7 +522,13 @@ export async function GET(req) {
     }
 
     return NextResponse.json(
-      { success: true, testObj: safeTestObj },
+      {
+        success: true,
+        testObj: {
+          ...safeTestObj,
+          alreadySubmitted,
+        },
+      },
       { headers: { "Cache-Control": "no-store" } },
     );
   } catch (error) {

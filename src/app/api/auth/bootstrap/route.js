@@ -17,6 +17,8 @@ import {
 } from "../../../../lib/authBootstrapEngine";
 import { extractClientIp } from "../../../../lib/authGuard";
 import { resolveExaminerTokenState } from "../../../../lib/billingEngine";
+import { normalizeFollowedIds } from "../../../../lib/adminEngine";
+import { invalidateEducatorFollowerCache } from "../../../../lib/followerEngine";
 
 export const dynamic = "force-dynamic";
 
@@ -248,8 +250,21 @@ export async function POST(req) {
     // --- ACCOUNT SELF-DELETION (Server-Authoritative Cleanup + Blacklist) ---
     if (action === "delete_account") {
       const existingSnap = await userRef.once("value");
-      const targetEmail = email || existingSnap.val()?.email || "";
+      const existingVal = existingSnap.exists() ? existingSnap.val() || {} : {};
+      if (existingVal.isBlocked === true) {
+        return NextResponse.json(
+          {
+            success: false,
+            code: "ACCOUNT_SUSPENDED",
+            message: "Suspended accounts cannot self-delete.",
+          },
+          { status: 403 },
+        );
+      }
+
+      const targetEmail = email || existingVal.email || "";
       const blacklistKeys = makeEmailBlacklistKeys(targetEmail);
+      const followedEntries = normalizeFollowedIds(existingVal.followed);
 
       const updates = {};
       for (const k of blacklistKeys) {
@@ -258,6 +273,23 @@ export async function POST(req) {
       updates[`users/${uid}`] = null;
 
       await adminDb.ref().update(updates);
+
+      // Cleanly decrement followerCount for UID-referenced educators
+      await Promise.all(
+        followedEntries
+          .filter((id) => id && !String(id).toUpperCase().startsWith("EXT-") && isValidFirebaseKey(String(id)))
+          .slice(0, 50)
+          .map(async (eduUid) => {
+            await adminDb
+              .ref(`users/${eduUid}/followerCount`)
+              .transaction((cur) =>
+                typeof cur === "number" ? Math.max(0, cur - 1) : cur,
+              )
+              .catch(() => {});
+            invalidateEducatorFollowerCache(eduUid);
+          }),
+      );
+
       await adminAuth.revokeRefreshTokens(uid).catch(() => {});
       await adminAuth.deleteUser(uid);
 

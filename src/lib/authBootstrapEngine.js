@@ -170,15 +170,30 @@ export function normalizeRollNo(rawRoll) {
  * Prevents unbounded memory growth by capping tracked keys via ES Map insertion order.
  */
 export class SlidingWindowRateLimiter {
-  constructor({ maxKeys = 4096 } = {}) {
+  constructor({
+    maxKeys = 4096,
+    maxRequests = 30,
+    maxAttempts = null,
+    windowMs = 60_000,
+  } = {}) {
     this.maxKeys = Math.max(64, Number(maxKeys) || 4096);
+    const configuredLimit = maxAttempts ?? maxRequests;
+    this.defaultMaxRequests = Math.max(1, Number(configuredLimit) || 30);
+    this.defaultWindowMs = Math.max(1000, Number(windowMs) || 60_000);
     this.buckets = new Map();
   }
 
-  consume(rawKey, { maxRequests = 30, windowMs = 60_000, now = Date.now() } = {}) {
+  consume(
+    rawKey,
+    {
+      maxRequests = this.defaultMaxRequests,
+      windowMs = this.defaultWindowMs,
+      now = Date.now(),
+    } = {},
+  ) {
     const key = String(rawKey || "global");
-    const limit = Math.max(1, Number(maxRequests) || 30);
-    const windowSize = Math.max(1000, Number(windowMs) || 60_000);
+    const limit = Math.max(1, Number(maxRequests) || this.defaultMaxRequests);
+    const windowSize = Math.max(1000, Number(windowMs) || this.defaultWindowMs);
 
     let timestamps = this.buckets.get(key);
     if (timestamps) {

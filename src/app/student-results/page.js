@@ -3,8 +3,8 @@
 import { useState, useEffect, useMemo, useRef } from "react";
 import { useAuth } from "../../context/AuthContext";
 import { useRouter } from "next/navigation";
-import { database, auth } from "../../lib/firebase";
-import { ref, get, onValue } from "firebase/database";
+import { auth } from "../../lib/firebase";
+import { authFetchJson } from "../../lib/authFetch";
 import ResultDetailView from "../../components/student/ResultDetailView";
 import {
   MATH_DELIMITER_RE,
@@ -185,7 +185,7 @@ export default function StudentResults() {
     window.scrollTo({ top: 0, behavior: "smooth" });
   };
 
-  // 🚀 BULLETPROOF FETCH WITH SWR CACHE, REALTIME RESULT-UNLOCK SYNC & UI STATE RESUME
+  // 🚀 SERVER-ISOLATED FETCH WITH SWR CACHE & VISIBILITY REFRESH
   const syncStudentHistory = async (uid, { silent = false } = {}) => {
     if (!uid) {
       setFetchingResults(false);
@@ -196,125 +196,14 @@ export default function StudentResults() {
     }
     beginSync("student_results");
     try {
-      let historyTemp = [];
-      try {
-        const userSubSnap = await get(ref(database, `user_submissions/${uid}`));
-        if (userSubSnap.exists()) {
-          const userSubs = userSubSnap.val();
-          const historyPromises = Object.keys(userSubs).map(async (key) => {
-            const sub = userSubs[key];
-            if (!sub) return null;
-            const testId = sub.testId || key;
-            if (!testId || testId === "undefined" || sub.score === undefined)
-              return null;
-
-            let title = sub.testTitle || "";
-            let code = sub.testCode || "N/A";
-            let totalMarks = sub.totalMarks;
-            let subject = sub.subject || "General";
-
-            let tVis = sub.resultVis || "manual";
-            let tScoreVis = sub.scoreVis || "show";
-            let tReleased = false;
-            let tPubTime = sub.resultPublishTime || null;
-            let tPassingMode = sub.passingMode || "none";
-            let tPassingValue = sub.passingValue ?? null;
-
-            try {
-              const cachedMeta = sessionMetaCache.get(testId);
-              let m = null;
-              if (
-                cachedMeta &&
-                Date.now() - cachedMeta.fetchedAt < META_CACHE_TTL_MS &&
-                !silent
-              ) {
-                m = cachedMeta.val;
-              } else {
-                const metaSnap = await get(ref(database, `tests_metadata/${testId}`));
-                if (metaSnap.exists()) {
-                  m = metaSnap.val();
-                  sessionMetaCache.set(testId, { val: m, fetchedAt: Date.now() });
-                }
-              }
-
-              if (m) {
-                title = m.title || title || `Assessment (${code})`;
-                code = m.code || code;
-                totalMarks = m.totalMarks || totalMarks || 100;
-                subject = m.subject || subject || "General";
-                tVis = m.resultVis || sub.resultVis || "manual";
-                tScoreVis = m.scoreVis || sub.scoreVis || "show";
-                tReleased = m.released === true;
-                tPubTime = m.resultPublishTime || sub.resultPublishTime || null;
-                tPassingMode = m.passingMode || sub.passingMode || "none";
-                tPassingValue =
-                  m.passingValue !== undefined
-                    ? m.passingValue
-                    : (sub.passingValue ?? null);
-              } else {
-                title = title || `Assessment (${code})`;
-                totalMarks = totalMarks || 100;
-                tVis = sub.resultVis || "manual";
-              }
-            } catch {
-              title = title || `Assessment (${code})`;
-              totalMarks = totalMarks || 100;
-              tVis = sub.resultVis || "manual";
-            }
-
-            return {
-              test: {
-                id: testId,
-                dbKey: key,
-                title,
-                code,
-                subject,
-                totalMarks: Number(totalMarks || 100),
-                resultVis: tVis,
-                scoreVis: tScoreVis,
-                released: tReleased,
-                resultPublishTime: tPubTime,
-                passingMode: tPassingMode,
-                passingValue: tPassingValue,
-              },
-              sub: {
-                score: Number(sub.score || 0),
-                time:
-                  sub.time ||
-                  (sub.timestamp
-                    ? new Date(sub.timestamp).toLocaleString("en-IN")
-                    : "Recent"),
-                timestamp: sub.timestamp || 0,
-                correct: sub.correct || 0,
-                wrong: sub.wrong || 0,
-                skipped: sub.skipped || 0,
-                isPublished: sub.isPublished === true,
-                roll: sub.studentRoll || sub.roll || null,
-                studentKey: sub.studentKey || key,
-              },
-              canView: true,
-            };
-          });
-
-          const resolvedHistory = await Promise.all(historyPromises);
-          historyTemp.push(...resolvedHistory.filter(Boolean));
-        }
-      } catch (err) {
-        console.warn("Fast fetch error:", err);
+      const { res, data } = await authFetchJson("/api/student/results", {
+        action: "summary",
+      });
+      if (!res.ok || !data?.success) {
+        return;
       }
 
-      const uniqueHistory = Array.from(
-        new Map(
-          historyTemp.map((item) => [
-            `${item.test.id}_${item.sub.timestamp || 0}_${item.sub.score ?? 0}`,
-            item,
-          ]),
-        ).values(),
-      );
-      uniqueHistory.sort(
-        (a, b) => (b.sub.timestamp || 0) - (a.sub.timestamp || 0),
-      );
-
+      const uniqueHistory = Array.isArray(data.vaultItems) ? data.vaultItems : [];
       setSwrCache(uid, "student_results_list", uniqueHistory);
       if (
         hasCollectionChanged(
@@ -380,20 +269,19 @@ export default function StudentResults() {
       }
     });
 
-    // Live listener detects examiner result publication & new attempts immediately without page reload
-    let skipFirst = true;
-    const unsub = onValue(ref(database, `user_submissions/${uid}`), () => {
-      if (skipFirst) {
-        skipFirst = false;
-        return;
+    const onFocusSync = () => {
+      if (!isCancelled && document.visibilityState === "visible") {
+        sessionMetaCache.clear();
+        syncStudentHistory(uid, { silent: true });
       }
-      sessionMetaCache.clear();
-      if (!isCancelled) syncStudentHistory(uid, { silent: true });
-    });
+    };
+    window.addEventListener("focus", onFocusSync);
+    document.addEventListener("visibilitychange", onFocusSync);
 
     return () => {
       isCancelled = true;
-      unsub();
+      window.removeEventListener("focus", onFocusSync);
+      document.removeEventListener("visibilitychange", onFocusSync);
     };
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [currentUser?.uid]);
@@ -496,55 +384,40 @@ export default function StudentResults() {
       };
 
       if (testId) {
-        // 1. Safely fetch / cache metadata and enforce server visibility lock
+        // 1. Authoritative Server Detail Fetch (enforces server release + scoreVis locks)
+        let foundDbSub = null;
         try {
-          const metaSnap = await get(ref(database, `tests_metadata/${testId}`));
-          if (metaSnap.exists()) {
-            const mVal = metaSnap.val();
-            sessionMetaCache.set(testId, { val: mVal, fetchedAt: Date.now() });
-            fullTest = { ...fullTest, ...mVal };
+          const { res: detRes, data: detData } = await authFetchJson(
+            "/api/student/results",
+            { action: "detail", testId },
+          );
+          if (detRes.status === 403) {
+            setUiBanner({
+              type: "warning",
+              msg:
+                detData?.message ||
+                "Results are not released by the examiner yet.",
+            });
+            return;
+          }
+          if (detRes.ok && detData?.detail) {
+            if (detData.detail.test) {
+              fullTest = { ...fullTest, ...detData.detail.test };
+            }
+            if (detData.detail.sub) {
+              foundDbSub = detData.detail.sub;
+            }
           }
         } catch {
-          console.warn("Meta fetch skipped");
+          console.warn("Server detail fetch skipped");
         }
 
-        if (!isExamResultVisible(fullTest, fullSub, Date.now())) {
+        if (!isExamResultVisible(fullTest, foundDbSub || fullSub, Date.now())) {
           setUiBanner({
             type: "warning",
             msg: "Results are not released by the examiner yet.",
           });
           return;
-        }
-
-        // 2. Find exact submission (UID / StudentKey / Roll)
-        let foundDbSub = null;
-        const exactStudentKey = historyItem.sub?.studentKey || safeUserKey;
-        const rollKey = currentUser?.rollNo
-          ? encodeURIComponent(currentUser.rollNo.trim().toLowerCase()).replace(
-              /\./g,
-              "_",
-            )
-          : null;
-
-        const searchKeys = Array.from(
-          new Set([exactStudentKey, safeUserKey, rollKey].filter(Boolean)),
-        );
-
-        for (const key of searchKeys) {
-          if (foundDbSub) break;
-          try {
-            const subSnap = await get(
-              ref(database, `test_submissions/${testId}/submissions/${key}`),
-            );
-            if (subSnap.exists()) {
-              const cand = subSnap.val();
-              if (Math.abs(Number(cand.score || 0) - targetScore) < 0.1) {
-                foundDbSub = cand;
-              }
-            }
-          } catch {
-            /* ignore permission/network errors */
-          }
         }
 
         // 3. Single Unified Recovery Call (only if questions OR submission missing — never double-calls!)

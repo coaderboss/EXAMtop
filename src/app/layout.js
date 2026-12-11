@@ -269,7 +269,12 @@ function Header() {
     const cleanCollege = (profileData.college || "").trim().slice(0, 120);
     const cleanPhone = (profileData.phone || "").trim().slice(0, 24);
 
-    if (userRole !== "examiner" && userRole !== "admin" && cleanRoll.length < 2) {
+    if (
+      userRole !== "examiner" &&
+      userRole !== "admin" &&
+      !currentUser?.profileLocked &&
+      cleanRoll.length < 2
+    ) {
       showToast("Exam ID / Roll Number must be at least 2 characters.", "error");
       return;
     }
@@ -280,14 +285,18 @@ function Header() {
         college: cleanCollege,
         phone: cleanPhone,
       };
-      if (userRole !== "examiner") {
+      const canEditRoll =
+        userRole !== "examiner" &&
+        userRole !== "admin" &&
+        !currentUser?.profileLocked;
+      if (canEditRoll) {
         updatePatch.rollNo = cleanRoll;
       }
       await update(ref(database, `users/${currentUser.uid}`), updatePatch);
       setProfileData({
         college: cleanCollege,
         phone: cleanPhone,
-        rollNo: userRole !== "examiner" ? cleanRoll : profileData.rollNo,
+        rollNo: canEditRoll ? cleanRoll : profileData.rollNo,
       });
       setIsEditingProfile(false);
       triggerSilentRefresh("profile_update");

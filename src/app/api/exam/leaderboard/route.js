@@ -164,17 +164,19 @@ export async function POST(req) {
     );
 
     const isOwner = Boolean(bundle?.ownerUid && bundle.ownerUid === callerUid);
-    if (!bundle?.ranksPublished && !isOwner) {
+    let isAdmin = false;
+    if (!isOwner) {
       const userSnap = await adminDb
         .ref(`users/${callerUid}/role`)
         .once("value");
-      const isAdmin = userSnap.exists() && userSnap.val() === "admin";
-      if (!isAdmin) {
-        return NextResponse.json(
-          { success: false, message: "Leaderboard ranks are not published yet." },
-          { status: 403 },
-        );
-      }
+      isAdmin = userSnap.exists() && userSnap.val() === "admin";
+    }
+
+    if (!bundle?.ranksPublished && !isOwner && !isAdmin) {
+      return NextResponse.json(
+        { success: false, message: "Leaderboard ranks are not published yet." },
+        { status: 403 },
+      );
     }
 
     if (!bundle || bundle.totalParticipants === 0) {
@@ -191,8 +193,22 @@ export async function POST(req) {
       );
     }
 
-    // Prefer authoritative server score for this caller UID when available
+    // Require recorded submission for non-owner/non-admin callers (prevents clientScore percentile probing)
     const serverCallerScore = bundle.scoreByUid?.[callerUid];
+    if (
+      !isOwner &&
+      !isAdmin &&
+      (serverCallerScore === undefined || !Number.isFinite(Number(serverCallerScore)))
+    ) {
+      return NextResponse.json(
+        {
+          success: false,
+          message: "Submit this exam to view percentile standings.",
+        },
+        { status: 403 },
+      );
+    }
+
     const effectiveScore = Number.isFinite(Number(serverCallerScore))
       ? Number(serverCallerScore)
       : clientScore;

@@ -60,6 +60,69 @@ export function verifyRazorpayWebhookSignature({
 }
 
 /**
+ * Verifies payment amount & INR currency, and settles any `authorized` payment
+ * via server-side Razorpay capture before minting plan tokens.
+ */
+export async function ensureRazorpayPaymentCaptured(
+  razorpay,
+  payment,
+  expectedAmountPaise,
+  expectedCurrency = "INR",
+) {
+  if (!payment || typeof payment !== "object") {
+    return { ok: false, status: 402, error: "Payment record unavailable." };
+  }
+  const amount = Number(payment.amount);
+  const currency = String(payment.currency || "").toUpperCase();
+  const status = String(payment.status || "").toLowerCase();
+
+  if (amount !== Number(expectedAmountPaise) || currency !== expectedCurrency) {
+    return {
+      ok: false,
+      status: 403,
+      error: "Payment amount or currency mismatch.",
+    };
+  }
+
+  if (status === "captured") {
+    return { ok: true, statusCode: 200, payment };
+  }
+
+  if (status === "authorized" && razorpay?.payments?.capture && payment.id) {
+    try {
+      const captured = await razorpay.payments.capture(
+        payment.id,
+        Number(expectedAmountPaise),
+        expectedCurrency,
+      );
+      if (String(captured?.status || "").toLowerCase() === "captured") {
+        return { ok: true, statusCode: 200, payment: captured };
+      }
+    } catch (capErr) {
+      try {
+        const refreshed = await razorpay.payments.fetch(payment.id);
+        if (String(refreshed?.status || "").toLowerCase() === "captured") {
+          return { ok: true, statusCode: 200, payment: refreshed };
+        }
+      } catch {
+        // Ignore secondary fetch error
+      }
+      return {
+        ok: false,
+        status: 402,
+        error: `Payment authorization capture failed (${capErr?.error?.description || capErr?.message || "uncaptured"}).`,
+      };
+    }
+  }
+
+  return {
+    ok: false,
+    status: 402,
+    error: `Payment not settled cleanly (status: ${status || "unknown"}).`,
+  };
+}
+
+/**
  * Atomically claims `claimed_payments/${paymentId}`, credits 100% into `premium_tokens`
  * (or 30-day Unlimited PRO), appends itemized receipt to `billingHistory` & `payment_logs`,
  * updates `payment_orders/${orderId}`, and busts creator/admin server caches.

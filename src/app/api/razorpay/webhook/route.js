@@ -64,11 +64,24 @@ export async function POST(req) {
       return NextResponse.json({ success: true, skipped: "Unmatched plan/user" });
     }
 
-    if (Number(payEntity?.amount) && Number(payEntity.amount) !== plan.amountPaise) {
+    const settledAmount = Number(payEntity?.amount ?? orderEntity?.amount ?? 0);
+    const settledCurrency = String(
+      payEntity?.currency || orderEntity?.currency || "",
+    ).toUpperCase();
+    const payStatus = String(payEntity?.status || "").toLowerCase();
+
+    if (settledAmount !== plan.amountPaise || (settledCurrency && settledCurrency !== "INR")) {
       return NextResponse.json(
-        { error: "Webhook amount mismatch." },
+        { error: "Webhook amount or currency mismatch." },
         { status: 400 },
       );
+    }
+
+    if (payStatus && payStatus !== "captured") {
+      return NextResponse.json({
+        success: true,
+        skipped: `Ignored payment status ${payStatus}`,
+      });
     }
 
     const settled = await settleVerifiedPayment({

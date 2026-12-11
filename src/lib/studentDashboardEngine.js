@@ -149,6 +149,91 @@ export function buildStudentHistoryRecord({
 }
 
 /**
+ * Server-safe Results Vault record serializer.
+ * Strips unreleased or hidden scores, counts, and per-question details before data leaves the server.
+ */
+export function buildVaultResultEntry({
+  testId,
+  dbKey = null,
+  sub,
+  meta = null,
+  includeDetails = false,
+  nowMs = Date.now(),
+}) {
+  if (!testId || !sub || typeof sub !== "object") return null;
+  if (meta && meta.isDeletedByExaminer === true) return null;
+
+  const title = String(meta?.title || sub.testTitle || "").trim();
+  if (!title || title.toLowerCase().includes("unnamed")) return null;
+
+  const code = String(meta?.code || sub.testCode || "N/A").trim();
+  const totalMarks = Math.max(
+    0,
+    Number(meta?.totalMarks ?? sub.totalMarks ?? 100) || 100,
+  );
+  const subject =
+    String(meta?.subject || sub.subject || "General").trim() || "General";
+
+  const tVis = meta?.resultVis || sub.resultVis || "manual";
+  const tScoreVis = meta?.scoreVis || sub.scoreVis || "show";
+  const tReleased = meta?.released === true;
+  const tPubTime = meta?.resultPublishTime || sub.resultPublishTime || null;
+  const tPassingMode = meta?.passingMode || sub.passingMode || "none";
+  const tPassingValue =
+    meta?.passingValue !== undefined
+      ? meta.passingValue
+      : (sub.passingValue ?? null);
+  const ranksPublished = meta?.ranksPublished === true;
+
+  const isVisible = isExamResultVisible(
+    {
+      resultVis: tVis,
+      released: tReleased,
+      resultPublishTime: tPubTime,
+    },
+    { isPublished: sub.isPublished === true },
+    nowMs,
+  );
+  const canShowScore = Boolean(isVisible && tScoreVis !== "hide");
+  const timestamp = resolveSubmissionTimestampMs(sub);
+
+  return {
+    test: {
+      id: String(testId),
+      dbKey: dbKey ? String(dbKey) : String(testId),
+      title,
+      code,
+      subject,
+      totalMarks,
+      resultVis: tVis,
+      scoreVis: tScoreVis,
+      released: tReleased,
+      ranksPublished,
+      resultPublishTime: tPubTime,
+      passingMode: tPassingMode,
+      passingValue: tPassingValue,
+    },
+    sub: {
+      score: canShowScore ? Number(sub.score || 0) : null,
+      time:
+        sub.time ||
+        (timestamp > 0 ? new Date(timestamp).toLocaleString("en-IN") : "Recent"),
+      timestamp,
+      correct: canShowScore ? Number(sub.correct || 0) : 0,
+      wrong: canShowScore ? Number(sub.wrong || 0) : 0,
+      skipped: canShowScore ? Number(sub.skipped || 0) : 0,
+      isPublished: sub.isPublished === true,
+      roll: sub.studentRoll || sub.roll || null,
+      studentKey: sub.studentKey || (dbKey ? String(dbKey) : String(testId)),
+      ...(includeDetails && canShowScore
+        ? { details: Array.isArray(sub.details) ? sub.details : [] }
+        : {}),
+    },
+    canView: isVisible,
+  };
+}
+
+/**
  * Computes consecutive active exam days ending today or yesterday, longest streak,
  * and active days in the trailing 7-day window in O(N) time.
  */

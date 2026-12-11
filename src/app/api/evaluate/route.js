@@ -2,8 +2,13 @@
 import { NextResponse } from "next/server";
 import { ServerValue } from "firebase-admin/database";
 import { adminDb } from "../../../lib/firebaseAdmin";
-import { verifyCaller } from "../../../lib/authGuard";
-import { gradeTestSubmission } from "../../../lib/examEngine";
+import { verifyCaller, extractClientIp } from "../../../lib/authGuard";
+import { SlidingWindowRateLimiter } from "../../../lib/authBootstrapEngine";
+import {
+  gradeTestSubmission,
+  evaluateExamAccessWindow,
+  evaluateSubmissionDeadline,
+} from "../../../lib/examEngine";
 import {
   coalesceCachedFetch,
   invalidateServerExamCache,
@@ -13,6 +18,8 @@ import {
   isUnlimitedPlanActive,
 } from "../../../lib/billingEngine";
 export const dynamic = "force-dynamic";
+
+const evalRateLimiter = new SlidingWindowRateLimiter({ maxKeys: 4096 });
 
 export async function POST(req) {
   try {
@@ -37,6 +44,22 @@ export async function POST(req) {
       );
     }
     const callerUid = authResult.callerUid;
+    const rateCheck = evalRateLimiter.consume(
+      `eval:${callerUid}:${extractClientIp(req)}`,
+      { maxRequests: 45, windowMs: 60_000 },
+    );
+    if (!rateCheck.allowed) {
+      return NextResponse.json(
+        {
+          success: false,
+          message: `Too many submission attempts. Retry in ${rateCheck.retryAfterSec}s.`,
+        },
+        {
+          status: 429,
+          headers: { "Retry-After": String(rateCheck.retryAfterSec) },
+        },
+      );
+    }
 
     let body;
     try {
@@ -201,6 +224,35 @@ export async function POST(req) {
 
     const { activeTestMeta, testQuestions, isLegacy, legacyTestKey } =
       paperBundle;
+
+    // 1.2 Server-Authoritative Exam Access Window (Blocks Paused/Deleted/Unscheduled submissions)
+    let accessCheck = evaluateExamAccessWindow(activeTestMeta, {
+      callerUid,
+      allowExpiredDraft: Boolean(isOfflineSync),
+    });
+    if (!accessCheck.allowed) {
+      const roleSnap = await adminDb
+        .ref(`users/${callerUid}/role`)
+        .once("value")
+        .catch(() => null);
+      if (roleSnap?.exists() && roleSnap.val() === "admin") {
+        accessCheck = evaluateExamAccessWindow(activeTestMeta, {
+          callerUid,
+          isAdmin: true,
+          allowExpiredDraft: Boolean(isOfflineSync),
+        });
+      }
+    }
+    if (!accessCheck.allowed) {
+      return NextResponse.json(
+        {
+          success: false,
+          code: accessCheck.code || "EXAM_UNAVAILABLE",
+          message: accessCheck.message,
+        },
+        { status: accessCheck.status || 403 },
+      );
+    }
 
     // 1.5. SECURITY BLOCK: Scalable O(1) Parallel Duplicate Check (UID + Secondary Roll Index)
     let alreadySubmitted = false;
@@ -372,40 +424,36 @@ export async function POST(req) {
       JSON.parse(JSON.stringify(obj, (k, v) => (v === undefined ? null : v)));
 
     // 🛡️ SEC-08 FIX: Dual Client + Authoritative Server-Side Exam Duration Enforcement
-    let isTimeExceeded = false;
-    let serverElapsedSeconds = null;
+    let startedAtMs = null;
     try {
       const sessSnap = await adminDb
         .ref(`exam_sessions/${testId}/${callerUid}`)
         .once("value");
       if (sessSnap.exists() && Number.isFinite(Number(sessSnap.val()?.startedAt))) {
-        serverElapsedSeconds = Math.max(
-          0,
-          Math.floor((Date.now() - Number(sessSnap.val().startedAt)) / 1000),
-        );
+        startedAtMs = Number(sessSnap.val().startedAt);
       }
     } catch (sessErr) {
       console.warn("Session timestamp lookup warning:", sessErr);
     }
 
-    if (activeTestMeta?.duration) {
-      const allowedSecs = Number(activeTestMeta.duration) * 60 + 180; // 3 min grace for submit latency
-      let reportedSecs = 0;
-      if (typeof timeTaken === "string" && timeTaken.includes(":")) {
-        const parts = timeTaken.split(":").map(Number);
-        if (parts.length === 2) {
-          reportedSecs = (parts[0] || 0) * 60 + (parts[1] || 0);
-        } else if (parts.length === 3) {
-          reportedSecs =
-            (parts[0] || 0) * 3600 + (parts[1] || 0) * 60 + (parts[2] || 0);
-        }
-      }
-      if (
-        reportedSecs > allowedSecs ||
-        (serverElapsedSeconds !== null && serverElapsedSeconds > allowedSecs)
-      ) {
-        isTimeExceeded = true;
-      }
+    const { serverElapsedSeconds, isTimeExceeded, hardExpired } =
+      evaluateSubmissionDeadline({
+        durationMinutes: activeTestMeta?.duration,
+        startedAtMs,
+        reportedTimeTaken: timeTaken,
+        isOfflineSync: Boolean(isOfflineSync),
+      });
+
+    if (!accessCheck.isPrivileged && hardExpired) {
+      return NextResponse.json(
+        {
+          success: false,
+          code: "DEADLINE_EXCEEDED",
+          message:
+            "Submission Rejected: The server-verified examination time limit has expired.",
+        },
+        { status: 403 },
+      );
     }
 
     const boundedCheatLogs = Array.isArray(cheatLogs)

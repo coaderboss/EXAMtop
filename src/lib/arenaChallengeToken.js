@@ -12,8 +12,18 @@ function deriveKeyBytes() {
   const rawSecret =
     process.env.ARENA_HMAC_SECRET ||
     process.env.FIREBASE_PRIVATE_KEY ||
-    process.env.GEMINI_API_KEY ||
-    "examitop_arena_sealed_fallback_key_2026";
+    process.env.GEMINI_API_KEY;
+  if (!rawSecret) {
+    if (process.env.NODE_ENV === "production") {
+      throw new Error(
+        "Arena challenge encryption secret is unconfigured in production.",
+      );
+    }
+    return crypto
+      .createHash("sha256")
+      .update("examitop_arena_dev_only_fallback_key")
+      .digest();
+  }
   return crypto.createHash("sha256").update(String(rawSecret)).digest();
 }
 

@@ -2,35 +2,35 @@
 "use client";
 import { useEffect } from "react";
 import Link from "next/link";
-import { database } from "../lib/firebase"; 
-import { ref, push, set } from "firebase/database";
 
 export default function GlobalError({ error, reset }) {
   useEffect(() => {
-    // 1. Console me dikhane ke liye
     console.error("ExamiTop Global Error Caught:", error);
 
-    // 2. Secretly Firebase me log karne ke liye
-    const logErrorToDB = async () => {
+    const logErrorToServer = async () => {
       try {
-        const errorRef = ref(database, "system_errors");
-        const newErrorLog = push(errorRef);
-        
-        await set(newErrorLog, {
-          message: error.message || "Unknown Error",
-          stack: error.stack || "No stack trace",
-          url: typeof window !== "undefined" ? window.location.href : "Server/Unknown",
-          userAgent: typeof navigator !== "undefined" ? navigator.userAgent : "Unknown",
-          timestamp: new Date().toISOString(),
-          status: "unresolved" // Admin panel me mark as resolved karne ke kaam aayega
+        await fetch("/api/system/log-error", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({
+            message: error?.message || "Unknown Error",
+            stack: error?.stack || "No stack trace",
+            url:
+              typeof window !== "undefined"
+                ? window.location.href
+                : "Server/Unknown",
+            userAgent:
+              typeof navigator !== "undefined"
+                ? navigator.userAgent
+                : "Unknown",
+          }),
         });
-      } catch (dbError) {
-        // Agar logging me hi error aa jaye toh kam se kam console me dikhe
-        console.error("Failed to log error to Firebase:", dbError);
+      } catch (logErr) {
+        console.error("Failed to report error to server:", logErr);
       }
     };
 
-    logErrorToDB();
+    logErrorToServer();
   }, [error]);
 
   return (
@@ -46,7 +46,7 @@ export default function GlobalError({ error, reset }) {
       </h1>
       
       <p className="text-[15px] text-slate-500 mb-8 max-w-md font-medium leading-relaxed">
-        We hit a small snag in the system, but don't worry—your data is completely safe. Our engineering team has been automatically notified.
+        We hit a small snag in the system, but don&apos;t worry—your data is completely safe. Our engineering team has been automatically notified.
       </p>
       
       <div className="flex flex-col sm:flex-row gap-4 w-full max-w-xs sm:max-w-md mx-auto justify-center">

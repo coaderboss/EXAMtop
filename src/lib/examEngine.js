@@ -1544,3 +1544,151 @@ export function applyManualOverrideToSubmission({
     },
   };
 }
+
+/**
+ * Pure server-authoritative exam availability, schedule window & pause evaluator.
+ * Shared across `/api/exam/fetch` and `/api/evaluate` so paused, deleted, archived,
+ * upcoming, or closed exams cannot be fetched or submitted bypassing frontend UI.
+ */
+export function evaluateExamAccessWindow(
+  testMeta,
+  {
+    callerUid = "",
+    isAdmin = false,
+    allowExpiredDraft = false,
+    nowMs = Date.now(),
+  } = {},
+) {
+  if (!testMeta || typeof testMeta !== "object") {
+    return {
+      allowed: false,
+      status: 404,
+      code: "NOT_FOUND",
+      message: "Examination not found.",
+    };
+  }
+
+  const isPrivileged = Boolean(
+    isAdmin ||
+      (callerUid &&
+        (testMeta.creatorUid === callerUid || testMeta.uid === callerUid)),
+  );
+  if (isPrivileged) {
+    return { allowed: true, isPrivileged: true };
+  }
+
+  if (testMeta.isDeletedByExaminer === true) {
+    return {
+      allowed: false,
+      status: 403,
+      code: "EXAM_DELETED",
+      message: "This examination is no longer available.",
+    };
+  }
+
+  if (testMeta.isArchived === true || testMeta.isArchivedForStudents === true) {
+    return {
+      allowed: false,
+      status: 403,
+      code: "EXAM_ARCHIVED",
+      message: "This examination has been archived.",
+    };
+  }
+
+  if (testMeta.isActive === false && !allowExpiredDraft) {
+    return {
+      allowed: false,
+      status: 403,
+      code: "EXAM_PAUSED",
+      message:
+        "Intake Closed: The examiner is no longer accepting new candidate entries.",
+    };
+  }
+
+  if (testMeta.openDate) {
+    const openMs = Date.parse(String(testMeta.openDate));
+    if (Number.isFinite(openMs) && nowMs < openMs) {
+      return {
+        allowed: false,
+        status: 403,
+        code: "EXAM_NOT_STARTED",
+        message:
+          "Examination Locked: This assessment has not started yet. Please join at the scheduled opening time.",
+      };
+    }
+  }
+
+  const rawClose = testMeta.closeDate || testMeta.expiryDate;
+  if (rawClose && !allowExpiredDraft) {
+    const closeMs = Date.parse(String(rawClose));
+    if (Number.isFinite(closeMs) && nowMs > closeMs) {
+      return {
+        allowed: false,
+        status: 403,
+        code: "EXAM_CLOSED",
+        message:
+          "Assessment Hall Closed: The intake window for this examination has ended.",
+      };
+    }
+  }
+
+  return { allowed: true, isPrivileged: false };
+}
+
+/**
+ * Pure server-side timer & deadline evaluator.
+ * Separates 3-minute network grace (`isTimeExceeded`) from hard anti-tamper deadline (`hardExpired`).
+ */
+export function evaluateSubmissionDeadline({
+  durationMinutes,
+  startedAtMs = null,
+  reportedTimeTaken = "",
+  isOfflineSync = false,
+  nowMs = Date.now(),
+}) {
+  const durMin = Number(durationMinutes || 0);
+  let serverElapsedSeconds = null;
+  if (Number.isFinite(Number(startedAtMs)) && Number(startedAtMs) > 0) {
+    serverElapsedSeconds = Math.max(
+      0,
+      Math.floor((nowMs - Number(startedAtMs)) / 1000),
+    );
+  }
+
+  if (!Number.isFinite(durMin) || durMin <= 0) {
+    return {
+      serverElapsedSeconds,
+      isTimeExceeded: false,
+      hardExpired: false,
+    };
+  }
+
+  const allowedSecs = durMin * 60 + 180;
+  let reportedSecs = 0;
+  if (typeof reportedTimeTaken === "string" && reportedTimeTaken.includes(":")) {
+    const parts = reportedTimeTaken.split(":").map(Number);
+    if (parts.length === 2) {
+      reportedSecs = (parts[0] || 0) * 60 + (parts[1] || 0);
+    } else if (parts.length === 3) {
+      reportedSecs =
+        (parts[0] || 0) * 3600 + (parts[1] || 0) * 60 + (parts[2] || 0);
+    }
+  }
+
+  const isTimeExceeded =
+    reportedSecs > allowedSecs ||
+    (serverElapsedSeconds !== null && serverElapsedSeconds > allowedSecs);
+
+  // Hard anti-cheat cutoff for live online submissions (> duration + 8 mins total drift)
+  const hardCutoffSecs = durMin * 60 + 480;
+  const hardExpired =
+    !isOfflineSync &&
+    serverElapsedSeconds !== null &&
+    serverElapsedSeconds > hardCutoffSecs;
+
+  return {
+    serverElapsedSeconds,
+    isTimeExceeded,
+    hardExpired,
+  };
+}

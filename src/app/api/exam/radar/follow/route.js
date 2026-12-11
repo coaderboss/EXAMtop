@@ -1,7 +1,12 @@
 // src/app/api/exam/radar/follow/route.js
 import { NextResponse } from "next/server";
 import { adminDb } from "@/lib/firebaseAdmin";
-import { verifyCaller, isValidFirebaseKey } from "@/lib/authGuard";
+import {
+  verifyCaller,
+  extractClientIp,
+  isValidFirebaseKey,
+} from "@/lib/authGuard";
+import { SlidingWindowRateLimiter } from "@/lib/authBootstrapEngine";
 import { normalizeFollowedIds } from "@/lib/adminEngine";
 import {
   invalidateEducatorFollowerCache,
@@ -9,6 +14,8 @@ import {
 } from "@/lib/followerEngine";
 
 export const dynamic = "force-dynamic";
+
+const followLimiter = new SlidingWindowRateLimiter({ maxKeys: 2048 });
 
 export async function POST(req) {
   try {
@@ -41,6 +48,22 @@ export async function POST(req) {
     }
     const action = "follow";
     const callerUid = authCheck.callerUid || authCheck.uid;
+    const followRate = followLimiter.consume(
+      `follow:${callerUid}:${extractClientIp(req)}`,
+      { maxRequests: 30, windowMs: 60_000 },
+    );
+    if (!followRate.allowed) {
+      return NextResponse.json(
+        {
+          success: false,
+          message: `Too many connection attempts. Retry in ${followRate.retryAfterSec}s.`,
+        },
+        {
+          status: 429,
+          headers: { "Retry-After": String(followRate.retryAfterSec) },
+        },
+      );
+    }
 
     if (!isValidFirebaseKey(educatorUid) || !isValidFirebaseKey(callerUid)) {
       return NextResponse.json(

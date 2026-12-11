@@ -11,6 +11,7 @@ import { getPricingPlan } from "../../../lib/billingEngine";
 import {
   getRazorpayClient,
   verifyRazorpayCheckoutSignature,
+  ensureRazorpayPaymentCaptured,
   settleVerifiedPayment,
 } from "../../../lib/razorpayServer";
 
@@ -134,18 +135,23 @@ export async function POST(req) {
       );
     }
 
-    const paymentStatus = String(payment?.status || "").toLowerCase();
-    if (
-      String(payment?.order_id || "") !== orderId ||
-      Number(payment?.amount) !== plan.amountPaise ||
-      (paymentStatus !== "captured" && paymentStatus !== "authorized")
-    ) {
+    if (String(payment?.order_id || "") !== orderId) {
       return NextResponse.json(
-        {
-          success: false,
-          error: `Payment not settled cleanly (status: ${paymentStatus || "unknown"}).`,
-        },
-        { status: 402 },
+        { success: false, error: "Payment order mismatch detected." },
+        { status: 403 },
+      );
+    }
+
+    const captureCheck = await ensureRazorpayPaymentCaptured(
+      razorpay,
+      payment,
+      plan.amountPaise,
+      "INR",
+    );
+    if (!captureCheck.ok) {
+      return NextResponse.json(
+        { success: false, error: captureCheck.error },
+        { status: captureCheck.status || 402 },
       );
     }
 

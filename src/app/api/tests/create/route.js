@@ -9,8 +9,12 @@ import {
 } from "../../../../lib/securityValidators";
 import { deductTestQuotaToken } from "../../../../lib/billingEngine";
 import { invalidateServerExamCache } from "../../../../lib/serverExamCache";
+import { extractClientIp } from "../../../../lib/authGuard";
+import { SlidingWindowRateLimiter } from "../../../../lib/authBootstrapEngine";
 
 export const dynamic = "force-dynamic";
+
+const createTestLimiter = new SlidingWindowRateLimiter({ maxKeys: 2048 });
 
 export async function POST(req) {
   try {
@@ -55,6 +59,16 @@ export async function POST(req) {
     }
 
     const uid = decodedToken.uid;
+    const rate = createTestLimiter.consume(
+      `create_test:${uid}:${extractClientIp(req)}`,
+      { maxRequests: 20, windowMs: 60_000 },
+    );
+    if (!rate.allowed) {
+      return NextResponse.json(
+        { error: `Too many exam publish attempts. Retry in ${rate.retryAfterSec}s.` },
+        { status: 429, headers: { "Retry-After": String(rate.retryAfterSec) } },
+      );
+    }
     if (decodedToken.firebase?.sign_in_provider === "anonymous") {
       return NextResponse.json(
         { error: "Anonymous accounts cannot publish exams." },

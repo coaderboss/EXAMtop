@@ -1,5 +1,6 @@
 import { NextResponse } from "next/server";
-import { adminDb, adminAuth } from "../../../../../lib/firebaseAdmin";
+import { adminDb } from "../../../../../lib/firebaseAdmin";
+import { verifyCaller } from "../../../../../lib/authGuard";
 import {
   coalesceCachedFetch,
   hasLegacyTestsNode,
@@ -29,37 +30,26 @@ async function handleRecovery(rawTestId, rawLegacyKey, req) {
     };
   }
 
-  // 🛡️ P0.2 SECURITY FIX: Authenticate the Caller
-  let callerUid = null;
-  let callerEmail = null;
-  let isAdmin = false;
-  const authHeader = req.headers.get("authorization");
-
-  if (authHeader && authHeader.startsWith("Bearer ")) {
-    try {
-      const token = authHeader.split("Bearer ")[1]?.trim();
-      if (token) {
-        const decodedToken = await adminAuth.verifyIdToken(token);
-        callerUid = decodedToken.uid;
-        callerEmail = decodedToken.email || null;
-        const userSnap = await adminDb.ref(`users/${callerUid}`).once("value");
-        if (userSnap.exists() && userSnap.val().role === "admin") {
-          isAdmin = true;
-        }
-      }
-    } catch (e) {
-      console.warn("Invalid token in recovery API:", e);
-    }
-  }
-
-  if (!callerUid) {
+  // 🛡️ Authenticate caller via central guard (revocation, block, email-verification checked)
+  const authCheck = await verifyCaller(req);
+  if (!authCheck.authorized) {
     return {
       success: false,
-      message: "Unauthorized: Valid authentication token required.",
+      message: authCheck.message || "Unauthorized: Valid authentication token required.",
       submissions: [],
       questions: [],
-      status: 401,
+      status: authCheck.status || 401,
     };
+  }
+
+  const callerUid = authCheck.callerUid;
+  const callerEmail = authCheck.email || null;
+  let isAdmin = false;
+  if (callerUid) {
+    const userSnap = await adminDb.ref(`users/${callerUid}/role`).once("value");
+    if (userSnap.exists() && userSnap.val() === "admin") {
+      isAdmin = true;
+    }
   }
 
   let testData = null;

@@ -4,9 +4,8 @@
 import { useState, useEffect, useRef, useMemo, useCallback } from "react";
 import { useAuth } from "../../context/AuthContext";
 import { useRouter } from "next/navigation";
-import { database } from "../../lib/firebase";
-import { ref, get, onValue } from "firebase/database";
 import { MotionConfig } from "framer-motion";
+import { authFetchJson } from "../../lib/authFetch";
 import {
   beginSync,
   endSync,
@@ -30,7 +29,6 @@ import { StudentDiagnosticsPanel } from "../../components/student/dashboard/Stud
 import { StudentExamLedger } from "../../components/student/dashboard/StudentExamLedger";
 
 const META_CACHE_TTL_MS = 60_000;
-const sessionMetaCache = new Map();
 
 export default function StudentDashboard() {
   const { currentUser, loading: authLoading } = useAuth();
@@ -49,6 +47,7 @@ export default function StudentDashboard() {
 
   const historyRef = useRef(myHistory);
   const uiHydratedRef = useRef(false);
+  const lastServerSyncRef = useRef(0);
 
   useEffect(() => {
     historyRef.current = myHistory;
@@ -64,7 +63,7 @@ export default function StudentDashboard() {
     }
   }, [fetchingResults, myHistory]);
 
-  // Privacy-safe RTDB fetch with 60s metadata cache & SWR persistence
+  // Server-authoritative privacy-masked fetch with SWR persistence
   const syncDashboardData = useCallback(async (uid, { silent = false } = {}) => {
     if (!uid) {
       setFetchingResults(false);
@@ -75,62 +74,39 @@ export default function StudentDashboard() {
     }
     beginSync("student_dashboard");
     try {
-      const historyTemp = [];
       const fetchNowMs = Date.now();
-      try {
-        const userSubSnap = await get(ref(database, `user_submissions/${uid}`));
-        if (userSubSnap.exists()) {
-          const userSubs = userSubSnap.val();
-          const subPromises = Object.keys(userSubs).map(async (key) => {
-            const sub = userSubs[key];
-            if (!sub) return null;
-            const testId = sub.testId || key;
-            if (!testId || testId === "undefined" || sub.score === undefined) {
-              return null;
-            }
-
-            let meta = null;
-            const cachedMeta = sessionMetaCache.get(String(testId));
-            if (cachedMeta && fetchNowMs - cachedMeta.fetchedAt < META_CACHE_TTL_MS) {
-              meta = cachedMeta.meta;
-            } else {
-              try {
-                const metaSnap = await get(ref(database, `tests_metadata/${testId}`));
-                meta = metaSnap.exists() ? metaSnap.val() : null;
-                sessionMetaCache.set(String(testId), {
-                  meta,
-                  fetchedAt: fetchNowMs,
-                });
-              } catch {
-                meta = cachedMeta?.meta || null;
-              }
-            }
-
-            return buildStudentHistoryRecord({
-              testId,
-              sub,
-              meta,
-              nowMs: fetchNowMs,
-            });
-          });
-
-          const resolvedSubs = await Promise.all(subPromises);
-          historyTemp.push(...resolvedSubs.filter(Boolean));
-        }
-      } catch (error) {
-        console.warn("Primary fetch error:", error);
+      const { res, data } = await authFetchJson("/api/student/results", {
+        action: "summary",
+      });
+      if (!res.ok || !data?.success) {
+        return;
       }
 
-      const uniqueHistory = Array.from(
-        new Map(
-          historyTemp.map((item) => [
-            `${item.testId}_${item.timestamp || 0}`,
-            item,
-          ]),
-        ).values(),
-      );
+      const rawItems = Array.isArray(data.dashboardItems) ? data.dashboardItems : [];
+      const uniqueHistory = rawItems
+        .map((item) =>
+          item && typeof item === "object"
+            ? buildStudentHistoryRecord({
+                testId: item.testId,
+                sub: item,
+                meta: {
+                  title: item.testTitle,
+                  code: item.testCode,
+                  subject: item.subject,
+                  totalMarks: item.totalMarks,
+                  resultVis: item.resultVis,
+                  scoreVis: item.scoreHidden ? "hide" : "show",
+                  released: item.isVisible,
+                  resultPublishTime: item.resultPublishTime,
+                },
+                nowMs: Number(data.serverTime || fetchNowMs),
+              }) || item
+            : null,
+        )
+        .filter(Boolean);
       uniqueHistory.sort((a, b) => (b.timestamp || 0) - (a.timestamp || 0));
 
+      lastServerSyncRef.current = Date.now();
       setSwrCache(uid, "student_history_summary", uniqueHistory);
       if (
         hasCollectionChanged(
@@ -141,7 +117,7 @@ export default function StudentDashboard() {
       ) {
         setMyHistory(uniqueHistory);
       }
-      setNowMs(fetchNowMs);
+      setNowMs(Number(data.serverTime || fetchNowMs));
     } catch (error) {
       console.error("Error fetching dashboard data:", error);
     } finally {
@@ -182,18 +158,22 @@ export default function StudentDashboard() {
       }
     });
 
-    let skipInitialEmit = true;
-    const unsub = onValue(ref(database, `user_submissions/${uid}`), () => {
-      if (skipInitialEmit) {
-        skipInitialEmit = false;
-        return;
+    const onFocusSync = () => {
+      if (
+        !isCancelled &&
+        document.visibilityState === "visible" &&
+        Date.now() - lastServerSyncRef.current >= META_CACHE_TTL_MS
+      ) {
+        syncDashboardData(uid, { silent: true });
       }
-      if (!isCancelled) syncDashboardData(uid, { silent: true });
-    });
+    };
+    window.addEventListener("focus", onFocusSync);
+    document.addEventListener("visibilitychange", onFocusSync);
 
     return () => {
       isCancelled = true;
-      unsub();
+      window.removeEventListener("focus", onFocusSync);
+      document.removeEventListener("visibilitychange", onFocusSync);
     };
   }, [currentUser?.uid, syncDashboardData]);
 

@@ -92,6 +92,7 @@ export async function POST(req) {
     const order = await razorpay.orders.create({
       amount: plan.amountPaise,
       currency: "INR",
+      payment_capture: 1,
       receipt: receiptSlug,
       notes: {
         planId: plan.id,
