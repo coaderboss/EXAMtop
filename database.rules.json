@@ -80,6 +80,12 @@
         ".read": "auth != null && (root.child('users').child(auth.uid).child('role').val() === 'admin' || data.child('studentUid').val() === auth.uid)",
         ".write": false
       }
+    },
+    "arena_profiles": {
+      "$uid": {
+        ".read": "auth != null && ($uid === auth.uid || root.child('users').child(auth.uid).child('role').val() === 'admin')",
+        ".write": false
+      }
     }
   }
 }
