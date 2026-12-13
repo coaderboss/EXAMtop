@@ -66,16 +66,6 @@ export default function EducatorRadar() {
     });
   }, []);
 
-  useEffect(() => {
-    if (!isMounted || nowTick <= 0) return undefined;
-    const delayMs = computeRadarNextTransitionMs(allRadarTests, nowTick);
-    if (delayMs === null) return undefined;
-    const timer = setTimeout(() => {
-      setNowTick(Date.now());
-    }, delayMs);
-    return () => clearTimeout(timer);
-  }, [isMounted, allRadarTests, nowTick]);
-
   const fetchRadarData = useCallback(
     async ({ silent = false } = {}) => {
       if (!currentUser?.uid) return;
@@ -106,7 +96,7 @@ export default function EducatorRadar() {
         );
 
         const radarFp = (t) =>
-          `${t?.id ?? t?.code ?? ""}|${t?.title ?? ""}|${t?.openDate ?? ""}|${t?.closeDate ?? t?.expiryDate ?? ""}|${t?.status ?? ""}|${t?.directEntry ? "1" : "0"}|${t?.isActive !== false}`;
+          `${t?.id ?? t?.code ?? ""}|${t?.code ?? ""}|${t?.title ?? ""}|${t?.openDate ?? ""}|${t?.closeDate ?? t?.expiryDate ?? ""}|${t?.status ?? ""}|${t?.directEntry ? "1" : "0"}|${t?.isActive !== false}`;
         if (
           hasCollectionChanged(radarTestsRef.current, freshFeed, radarFp) ||
           freshFeed.length === 0
@@ -135,6 +125,18 @@ export default function EducatorRadar() {
     },
     [currentUser],
   );
+
+  // Re-sync live radar feed automatically when a scheduled exam hits openDate/closeDate boundary
+  useEffect(() => {
+    if (!isMounted || nowTick <= 0) return undefined;
+    const delayMs = computeRadarNextTransitionMs(allRadarTests, nowTick);
+    if (delayMs === null) return undefined;
+    const timer = setTimeout(() => {
+      setNowTick(Date.now());
+      fetchRadarData({ silent: true });
+    }, delayMs);
+    return () => clearTimeout(timer);
+  }, [isMounted, allRadarTests, nowTick, fetchRadarData]);
 
   useEffect(() => {
     if (!isMounted || authLoading || !currentUser?.uid) return undefined;
@@ -388,7 +390,28 @@ export default function EducatorRadar() {
           return;
         }
 
-        if (!test.code) {
+        let resolvedCode = String(test.code || "").trim();
+        if (!resolvedCode && currentUser?.uid) {
+          const { res: syncRes, data: syncData } = await authFetchJson(
+            "/api/exam/radar",
+            {},
+          );
+          if (syncRes.ok && syncData?.success && Array.isArray(syncData.feed)) {
+            setAllRadarTests(syncData.feed);
+            const matched = syncData.feed.find(
+              (item) =>
+                item &&
+                ((test.id && item.id === test.id) ||
+                  (item.creatorUid === test.creatorUid &&
+                    item.title === test.title)),
+            );
+            if (matched?.code) {
+              resolvedCode = String(matched.code).trim();
+            }
+          }
+        }
+
+        if (!resolvedCode) {
           setSysAlert({
             title: "Passcode Entry Needed",
             msg: "Direct Join is locked for this exam. Please use Join with Code on the Student Portal.",
@@ -397,7 +420,7 @@ export default function EducatorRadar() {
           return;
         }
 
-        const secretToken = btoa(`${test.code}-EXAMITOP-AUTO-RADAR`);
+        const secretToken = btoa(`${resolvedCode}-EXAMITOP-AUTO-RADAR`);
         router.push(`/student?token=${secretToken}`);
       } catch {
         setSysAlert({

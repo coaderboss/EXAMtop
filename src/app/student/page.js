@@ -101,6 +101,45 @@ async function resolveTokenBounded(user, forceRefresh = false, timeoutMs = 5000)
   }
 }
 
+async function ensureFirebaseAuthToken(forceRefresh = false, timeoutMs = 4500) {
+  if (!auth) return { token: "", user: null, authBlocked: true };
+  if (!auth.currentUser && typeof auth.authStateReady === "function") {
+    await Promise.race([
+      auth.authStateReady(),
+      new Promise((resolve) => setTimeout(resolve, timeoutMs)),
+    ]).catch(() => {});
+  }
+
+  let fbUser = auth.currentUser;
+  if (!fbUser) {
+    try {
+      const cred = await Promise.race([
+        signInAnonymously(auth),
+        new Promise((_, reject) =>
+          setTimeout(() => reject(new Error("Guest auth timeout")), timeoutMs),
+        ),
+      ]);
+      fbUser = cred?.user || auth.currentUser;
+    } catch (err) {
+      return {
+        token: "",
+        user: null,
+        authBlocked: true,
+        errorCode: err?.code || "",
+      };
+    }
+  }
+
+  if (!fbUser || typeof fbUser.getIdToken !== "function") {
+    return { token: "", user: null, authBlocked: true };
+  }
+
+  const token = await resolveTokenBounded(fbUser, forceRefresh, timeoutMs).catch(
+    () => "",
+  );
+  return { token, user: fbUser, authBlocked: !token };
+}
+
 // Thundering-Herd Resilient Evaluation POST with AbortController Timeout & Jittered Backoff (429/502/503/504)
 async function postEvaluateWithBackoff(
   url,
@@ -1336,15 +1375,6 @@ function StudentPortalContent() {
       (typeof overrideRoll === "string" ? overrideRoll : roll) || "";
 
     setJoinError("");
-    let activeUser = currentUser || auth.currentUser;
-    if (!activeUser) {
-      try {
-        const cred = await signInAnonymously(auth);
-        activeUser = cred.user;
-      } catch (authErr) {
-        console.warn("Silent guest auth init:", authErr);
-      }
-    }
     if (!finalName.trim()) {
       setJoinError("Please enter your full name.");
       return;
@@ -1368,17 +1398,38 @@ function StudentPortalContent() {
         t = localTests.find((x) => x.code === codeUpper);
       }
 
+      const authRes = await ensureFirebaseAuthToken(false, 4500);
+      const activeUser = authRes.user || auth.currentUser;
+
       // 🚀 SERVER-STRIPPED PAPER FETCH (Auth-Verified, Coalesced 10K+ LRU API + Live Gates)
       if (!t) {
+        if (!authRes.token) {
+          const authMsg =
+            authRes.errorCode === "auth/operation-not-allowed"
+              ? "Guest login is disabled. Please sign in with your registered account to enter the exam."
+              : "Session verification failed. Please refresh the page or sign in and try again.";
+          if (isAutoJoin) setSysModal({ type: "error", msg: authMsg });
+          else setJoinError(authMsg);
+          setIsFetchingTest(false);
+          return;
+        }
+
         try {
-          const tokenSource = activeUser || auth.currentUser;
-          const optToken = tokenSource
-            ? await resolveTokenBounded(tokenSource, false, 3000).catch(() => "")
-            : "";
-          const res = await fetch(
+          let fetchToken = authRes.token;
+          let res = await fetch(
             `/api/exam/fetch?code=${encodeURIComponent(codeUpper)}`,
-            optToken ? { headers: { Authorization: `Bearer ${optToken}` } } : undefined,
+            { headers: { Authorization: `Bearer ${fetchToken}` } },
           );
+          if (res.status === 401) {
+            const refreshed = await ensureFirebaseAuthToken(true, 4500);
+            if (refreshed.token) {
+              fetchToken = refreshed.token;
+              res = await fetch(
+                `/api/exam/fetch?code=${encodeURIComponent(codeUpper)}`,
+                { headers: { Authorization: `Bearer ${fetchToken}` } },
+              );
+            }
+          }
           const textRes = await res.text();
 
           try {
@@ -1778,10 +1829,11 @@ function StudentPortalContent() {
     }
 
     // Lock & reconcile immutable server start timestamp for candidates (anti cache-clear / incognito reset)
-    if (!activeTest.isLocal && !isExaminerDemo && auth.currentUser) {
-      resolveTokenBounded(auth.currentUser, false, 5000)
-        .then((token) =>
-          fetch("/api/exam/fetch", {
+    if (!activeTest.isLocal && !isExaminerDemo) {
+      ensureFirebaseAuthToken(false, 5000)
+        .then(async ({ token }) => {
+          if (!token) return null;
+          let res = await fetch("/api/exam/fetch", {
             method: "POST",
             headers: {
               "Content-Type": "application/json",
@@ -1793,9 +1845,29 @@ function StudentPortalContent() {
               name: name || "",
               hasLocalDraft: Boolean(draftToResume),
             }),
-          }),
-        )
+          });
+          if (res.status === 401) {
+            const refreshed = await ensureFirebaseAuthToken(true, 5000);
+            if (refreshed.token) {
+              res = await fetch("/api/exam/fetch", {
+                method: "POST",
+                headers: {
+                  "Content-Type": "application/json",
+                  Authorization: `Bearer ${refreshed.token}`,
+                },
+                body: JSON.stringify({
+                  testId: activeTest.id,
+                  roll: roll || "",
+                  name: name || "",
+                  hasLocalDraft: Boolean(draftToResume),
+                }),
+              });
+            }
+          }
+          return res;
+        })
         .then(async (res) => {
+          if (!res) return null;
           const data = await res.json().catch(() => null);
           if (!res.ok && (res.status === 403 || res.status === 409) && data?.message) {
             setActiveTest(null);
