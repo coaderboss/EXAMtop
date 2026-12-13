@@ -7,7 +7,10 @@ import {
   validatePublishMetadata,
   validateQuestionItem,
 } from "../../../../lib/securityValidators";
-import { deductTestQuotaToken } from "../../../../lib/billingEngine";
+import {
+  deductTestQuotaToken,
+  resolveExaminerTokenState,
+} from "../../../../lib/billingEngine";
 import { invalidateServerExamCache } from "../../../../lib/serverExamCache";
 import { extractClientIp } from "../../../../lib/authGuard";
 import { SlidingWindowRateLimiter } from "../../../../lib/authBootstrapEngine";
@@ -90,6 +93,12 @@ export async function POST(req) {
 
     // 🛡️ SEC-ROLE: Enforce server-side Examiner/Admin role and block status before quota or DB writes
     const userSnap = await adminDb.ref(`users/${uid}`).once("value");
+    if (!userSnap.exists()) {
+      return NextResponse.json(
+        { error: "Examiner profile not found. Please refresh and sign in again." },
+        { status: 404 },
+      );
+    }
     const userRecord = userSnap.val() || {};
     if (userRecord.isBlocked === true) {
       return NextResponse.json(
@@ -108,6 +117,14 @@ export async function POST(req) {
       return NextResponse.json(
         { error: "Complete onboarding profile verification before publishing exams." },
         { status: 403 },
+      );
+    }
+
+    const quotaPreCheck = deductTestQuotaToken(userRecord);
+    if (!quotaPreCheck.ok) {
+      return NextResponse.json(
+        { error: quotaPreCheck.error || "Limit Exceeded. Zero tokens available." },
+        { status: 402 },
       );
     }
 
@@ -202,18 +219,24 @@ export async function POST(req) {
       testMetadata.code = generateCleanCode();
     }
 
-    // 2. ATOMIC QUOTA TRANSACTION (Expiry-Aware & Zero Legacy Spillover)
+    // 2. ATOMIC QUOTA TRANSACTION (Handles Firebase RTDB speculative Pass #1 `null` safely)
     const userRef = adminDb.ref(`users/${uid}`);
     let testTokenType = "free";
     let isUnlimited = false;
+    let remainingState = resolveExaminerTokenState(userRecord);
 
     const txResult = await userRef.transaction((userData) => {
-      const deducted = deductTestQuotaToken(userData);
+      // RTDB SDK calls transaction callback with `null` on Pass #1 before syncing server state.
+      // Returning a speculative candidate from `userRecord` forces server hash check -> Pass #2 gets real `userData`.
+      const sourceUser =
+        userData && typeof userData === "object" ? userData : userRecord;
+      const deducted = deductTestQuotaToken(sourceUser);
       if (!deducted.ok) {
-        return; // Abort transaction (Zero tokens available or missing user)
+        return; // Abort transaction when authoritative server state truly has 0 tokens
       }
       testTokenType = deducted.tokenType;
       isUnlimited = deducted.tokenType === "unlimited";
+      remainingState = resolveExaminerTokenState(deducted.updatedUser);
       return deducted.updatedUser;
     });
 
@@ -285,19 +308,21 @@ export async function POST(req) {
       // Rollback quota deduction if exam data write fails
       if (!isUnlimited) {
         await userRef.transaction((data) => {
-          if (!data || typeof data !== "object") return data;
+          const base = data && typeof data === "object" ? data : userRecord;
           const nextPremium =
             testTokenType === "premium"
-              ? Math.max(0, Number(data.premium_tokens || 0)) + 1
-              : Math.max(0, Number(data.premium_tokens || 0));
+              ? Math.max(0, Number(base.premium_tokens || 0)) + 1
+              : Math.max(0, Number(base.premium_tokens || 0));
           const nextFree =
             testTokenType === "free"
-              ? Math.max(0, Number(data.free_tokens || 0)) + 1
-              : Math.max(0, Number(data.free_tokens || 0));
-          data.premium_tokens = nextPremium;
-          data.free_tokens = nextFree;
-          data.available_quota = nextPremium + nextFree;
-          return data;
+              ? Math.max(0, Number(base.free_tokens || 0)) + 1
+              : Math.max(0, Number(base.free_tokens || 0));
+          return {
+            ...base,
+            premium_tokens: nextPremium,
+            free_tokens: nextFree,
+            available_quota: nextPremium + nextFree,
+          };
         });
       }
       throw dbErr;
@@ -308,6 +333,10 @@ export async function POST(req) {
     return NextResponse.json({
       success: true,
       tokenType: testTokenType,
+      remainingTokens: remainingState.totalTokens,
+      freeTokens: remainingState.freeTokens,
+      premiumTokens: remainingState.premiumTokens,
+      isUnlimited: remainingState.isUnlimited,
       message: "Exam Published Successfully.",
     });
   } catch (error) {

@@ -1365,6 +1365,7 @@ export default function CreateTest() {
     };
 
     try {
+      let publishedPayload = null;
       if (isOffline) {
         saveOfflineTestSafe({
           ...testMetadata,
@@ -1411,9 +1412,11 @@ export default function CreateTest() {
         } catch {
           data = {};
         }
+        publishedPayload = data;
 
         if (!response.ok) {
           if (response.status === 402) {
+            fetchLiveQuota(activeUser.uid, { silent: true });
             setPreFlightModalOpen(false);
             setMismatchModal(null);
             setLimitExceededModal(true);
@@ -1475,16 +1478,28 @@ export default function CreateTest() {
         );
       }
       if (!isOffline && !isUnlimited) {
-        setUserQuota((prev) => {
-          const nextQ = Math.max(0, prev - 1);
+        if (typeof publishedPayload?.remainingTokens === "number") {
+          setUserQuota(publishedPayload.remainingTokens);
           if (currentUser?.uid) {
             setSwrCache(currentUser.uid, "create_quota", {
-              quota: nextQ,
-              isUnlimited: false,
+              quota: publishedPayload.remainingTokens,
+              freeTokens: publishedPayload.freeTokens,
+              premiumTokens: publishedPayload.premiumTokens,
+              isUnlimited: Boolean(publishedPayload.isUnlimited),
             });
           }
-          return nextQ;
-        });
+        } else {
+          setUserQuota((prev) => {
+            const nextQ = Math.max(0, prev - 1);
+            if (currentUser?.uid) {
+              setSwrCache(currentUser.uid, "create_quota", {
+                quota: nextQ,
+                isUnlimited: false,
+              });
+            }
+            return nextQ;
+          });
+        }
       }
     } catch (err) {
       console.error("Save Error:", err);
