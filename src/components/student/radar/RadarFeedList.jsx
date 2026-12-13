@@ -4,6 +4,7 @@ import { motion } from "framer-motion";
 import {
   getRadarExamStatus,
   formatRadarCountdown,
+  parseRadarTimestampMs,
 } from "../../../lib/radarEngine";
 
 const STATUS_BADGE_MAP = {
@@ -62,10 +63,9 @@ function getSubjectBadge(subject) {
 }
 
 function formatScheduleTime(dateString) {
-  if (!dateString) return "Scheduled";
-  const d = new Date(dateString);
-  if (Number.isNaN(d.getTime())) return "Scheduled";
-  return d.toLocaleDateString("en-IN", {
+  const ms = parseRadarTimestampMs(dateString);
+  if (!Number.isFinite(ms)) return "Scheduled";
+  return new Date(ms).toLocaleDateString("en-IN", {
     month: "short",
     day: "numeric",
     hour: "2-digit",

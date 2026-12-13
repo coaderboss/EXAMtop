@@ -773,6 +773,7 @@ export const MonthlyScheduleWidget = memo(function MonthlyScheduleWidget({
           <div className="space-y-1.5">
             {examsOnSelected.map((t) => {
               const dt = new Date(t.openDate);
+              const validDt = Number.isFinite(dt.getTime());
               return (
                 <button
                   key={t.id}
@@ -786,10 +787,12 @@ export const MonthlyScheduleWidget = memo(function MonthlyScheduleWidget({
                     </div>
                     <div className="text-[11px] text-slate-500 font-medium flex items-center gap-1.5 mt-0.5 tabular-nums">
                       <span className="text-blue-700 font-bold">
-                        {dt.toLocaleTimeString("en-IN", {
-                          hour: "2-digit",
-                          minute: "2-digit",
-                        })}
+                        {validDt
+                          ? dt.toLocaleTimeString("en-IN", {
+                              hour: "2-digit",
+                              minute: "2-digit",
+                            })
+                          : "Scheduled"}
                       </span>
                       <span>·</span>
                       <span className="font-mono">#{t.code}</span>

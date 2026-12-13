@@ -38,6 +38,7 @@ export default function StudioModals({
   resultVis,
   resultPublishTime,
   scoreVis,
+  openDate,
   expiryDate,
   isOffline,
   isProcessingSave,
@@ -533,12 +534,19 @@ export default function StudioModals({
 
                     <div>
                       <span className="text-[10px] font-black uppercase tracking-wider text-slate-400 block mb-0.5">
-                        Hall Intake Deadline
+                        Hall Intake Window
                       </span>
+                      {openDate && (
+                        <span className="font-bold text-amber-700 block text-[11px]">
+                          Opens: {openDate.replace("T", " ")}
+                        </span>
+                      )}
                       <span className="font-black text-slate-900 block">
                         {expiryDate
-                          ? expiryDate.replace("T", " ")
-                          : "No Expiry Set (Always Open)"}
+                          ? `Closes: ${expiryDate.replace("T", " ")}`
+                          : openDate
+                            ? "No Close Expiry Set"
+                            : "Immediate / Always Open"}
                       </span>
                       {Object.keys(sectionRules || {}).some(
                         (s) => Number(sectionRules[s]) > 0,

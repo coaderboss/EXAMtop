@@ -5,6 +5,7 @@
  */
 import { evaluatePasswordPolicy } from "./passwordPolicy.js";
 import { isUnlimitedPlanActive } from "./billingEngine.js";
+import { isLiveSessionFresh } from "./livePresenceEngine.js";
 
 const DAY_MS = 86_400_000;
 
@@ -469,7 +470,7 @@ export function computeAdminTelemetry({
     }
   }
 
-  // Count live candidates cleanly from active `live_sessions` (< 3 min heartbeat)
+  // Count live candidates cleanly from active `live_sessions` (2-min heartbeat TTL)
   let liveCandidatesCount = 0;
   const liveTestsSet = new Set();
   if (liveSessionsVal && typeof liveSessionsVal === "object") {
@@ -478,10 +479,7 @@ export function computeAdminTelemetry({
       let activeInTest = 0;
       for (const sess of Object.values(sessions)) {
         if (!sess || typeof sess !== "object") continue;
-        const lastPing = parseTimestampSafe(
-          sess.lastPing || sess.updatedAt || sess.timestamp
-        );
-        if (lastPing === 0 || nowMs - lastPing <= 180_000) {
+        if (isLiveSessionFresh(sess, nowMs)) {
           activeInTest += 1;
         }
       }

@@ -3,6 +3,11 @@ import { NextResponse } from "next/server";
 import { adminDb } from "../../../../../lib/firebaseAdmin";
 import { verifyTestOwnerOrAdmin } from "../../../../../lib/authGuard";
 import { invalidateServerExamCache } from "../../../../../lib/serverExamCache";
+import {
+  toUtcIsoTimestamp,
+  resolveCloseDateRaw,
+  validateScheduleWindow,
+} from "../../../../../lib/scheduleEngine";
 
 export const dynamic = "force-dynamic";
 
@@ -53,6 +58,23 @@ export async function POST(req) {
       );
     }
 
+    const targetId = cleanTestId || cleanLegacyKey;
+    const metaSnap = await adminDb.ref(`tests_metadata/${targetId}`).once("value");
+    const isSplitArch = metaSnap.exists();
+    let existingRecord = isSplitArch ? metaSnap.val() || {} : null;
+    const legacyTarget = cleanLegacyKey || cleanTestId;
+
+    if (!isSplitArch) {
+      const legacySnap = await adminDb.ref(`tests/${legacyTarget}`).once("value");
+      if (!legacySnap.exists()) {
+        return NextResponse.json(
+          { success: false, message: "Exam record not found." },
+          { status: 404 },
+        );
+      }
+      existingRecord = legacySnap.val() || {};
+    }
+
     // Build strictly validated settings patch
     const cleanPatch = {};
 
@@ -89,10 +111,21 @@ export async function POST(req) {
         );
       }
       cleanPatch.resultVis = vis;
-      cleanPatch.resultPublishTime =
-        vis === "scheduled" && settings.resultPublishTime
-          ? String(settings.resultPublishTime)
-          : null;
+      if (vis === "scheduled") {
+        const pubIso = toUtcIsoTimestamp(settings.resultPublishTime);
+        if (!pubIso) {
+          return NextResponse.json(
+            {
+              success: false,
+              message: "Please provide a valid scheduled result publish date & time.",
+            },
+            { status: 400 },
+          );
+        }
+        cleanPatch.resultPublishTime = pubIso;
+      } else {
+        cleanPatch.resultPublishTime = null;
+      }
     }
 
     if (settings.radarVisible !== undefined) {
@@ -101,11 +134,34 @@ export async function POST(req) {
     if (settings.radarNote !== undefined) {
       cleanPatch.radarNote = String(settings.radarNote || "").slice(0, 140);
     }
-    if (settings.openDate !== undefined) {
-      cleanPatch.openDate = settings.openDate ? String(settings.openDate) : "";
-    }
-    if (settings.closeDate !== undefined) {
-      cleanPatch.closeDate = settings.closeDate ? String(settings.closeDate) : "";
+    if (settings.openDate !== undefined || settings.closeDate !== undefined) {
+      const mergedOpen =
+        settings.openDate !== undefined
+          ? settings.openDate
+          : existingRecord?.openDate || "";
+      const mergedClose =
+        settings.closeDate !== undefined
+          ? settings.closeDate
+          : resolveCloseDateRaw(existingRecord);
+
+      const winCheck = validateScheduleWindow({
+        openDate: mergedOpen,
+        closeDate: mergedClose,
+        requireFutureClose: false,
+      });
+      if (!winCheck.valid) {
+        return NextResponse.json(
+          { success: false, message: winCheck.error },
+          { status: 400 },
+        );
+      }
+      if (settings.openDate !== undefined) {
+        cleanPatch.openDate = winCheck.openIso;
+      }
+      if (settings.closeDate !== undefined) {
+        cleanPatch.closeDate = winCheck.closeIso;
+        cleanPatch.expiryDate = winCheck.closeIso;
+      }
     }
     if (settings.directEntry !== undefined) {
       cleanPatch.directEntry = Boolean(settings.directEntry);
@@ -181,16 +237,12 @@ export async function POST(req) {
       );
     }
 
-    const targetId = cleanTestId || cleanLegacyKey;
-    const metaSnap = await adminDb.ref(`tests_metadata/${targetId}`).once("value");
-    const isSplitArch = metaSnap.exists();
     let resolvedCode = code ? String(code).trim().toUpperCase() : "";
 
     const updates = {};
     if (isSplitArch) {
-      const existingMeta = metaSnap.val() || {};
-      if (!resolvedCode && existingMeta.code) {
-        resolvedCode = String(existingMeta.code).trim().toUpperCase();
+      if (!resolvedCode && existingRecord?.code) {
+        resolvedCode = String(existingRecord.code).trim().toUpperCase();
       }
       for (const [k, v] of Object.entries(cleanPatch)) {
         updates[`tests_metadata/${targetId}/${k}`] = v;
@@ -199,17 +251,8 @@ export async function POST(req) {
         updates[`test_questions/${targetId}/questions`] = questions;
       }
     } else {
-      const legacyTarget = cleanLegacyKey || cleanTestId;
-      const legacySnap = await adminDb.ref(`tests/${legacyTarget}`).once("value");
-      if (!legacySnap.exists()) {
-        return NextResponse.json(
-          { success: false, message: "Exam record not found." },
-          { status: 404 },
-        );
-      }
-      const existingLegacy = legacySnap.val() || {};
-      if (!resolvedCode && existingLegacy.code) {
-        resolvedCode = String(existingLegacy.code).trim().toUpperCase();
+      if (!resolvedCode && existingRecord?.code) {
+        resolvedCode = String(existingRecord.code).trim().toUpperCase();
       }
       for (const [k, v] of Object.entries(cleanPatch)) {
         updates[`tests/${legacyTarget}/${k}`] = v;

@@ -28,6 +28,16 @@ import {
   applyManualOverrideToSubmission,
 } from "../../lib/examEngine";
 import {
+  parseScheduleTimestampMs,
+  toUtcIsoTimestamp,
+  toDateTimeLocalValue,
+  resolveCloseDateRaw,
+  validateScheduleWindow,
+  getUnifiedExamLifecycleStatus,
+  computeNextScheduleTransitionMs,
+} from "../../lib/scheduleEngine";
+import { aggregateLiveSessions } from "../../lib/livePresenceEngine";
+import {
   beginSync,
   endSync,
   readRouteUiState,
@@ -128,8 +138,22 @@ export default function ManageTests() {
   const [evalFilter, setEvalFilter] = useState("all");
   const [evalSectionFilter, setEvalSectionFilter] = useState("all_sections"); // NAYA: Examiner Section Filter
   const [followerCount, setFollowerCount] = useState(0);
-  const [liveCount, setLiveCount] = useState(0);
+  const [liveTelemetry, setLiveTelemetry] = useState({
+    testId: null,
+    count: 0,
+    candidates: [],
+  });
+  const [isRefreshingLive, setIsRefreshingLive] = useState(false);
   const [isActionLoading, setIsActionLoading] = useState(false);
+
+  const liveCount =
+    selectedTest?.id && liveTelemetry.testId === selectedTest.id
+      ? liveTelemetry.count
+      : 0;
+  const liveCandidates =
+    selectedTest?.id && liveTelemetry.testId === selectedTest.id
+      ? liveTelemetry.candidates
+      : [];
 
   // --- SYSTEM POPUP STATES ---
   const [sysAlert, setSysAlert] = useState(null); // { title, msg, type }
@@ -706,29 +730,78 @@ export default function ManageTests() {
     pendingEvalIdx,
   ]);
 
+  const fetchLiveTelemetryRef = useRef(null);
+
   useEffect(() => {
-    // 🛡️ SCALE FIX: Replace monolithic onValue socket storm with lightweight interval polling
-    if (!selectedTest?.id || isOffline) return;
+    // 🛡️ SCALE + DSA FIX: Scoped live telemetry per selectedTest.id (zero stale carryover),
+    // deduplicated by identity + 2m heartbeat TTL, and self-healing server ghost pruning.
+    if (!selectedTest?.id || isOffline) {
+      fetchLiveTelemetryRef.current = null;
+      return;
+    }
 
     let isSubscribed = true;
-    const fetchLiveCount = async () => {
+    const targetId = selectedTest.id;
+    const targetLegacyKey = selectedTest.dbKey || selectedTest.id;
+
+    const fetchLiveCount = async ({ forceServer = false } = {}) => {
       if (
-        (typeof document !== "undefined" && document.hidden) ||
-        hasEvaluateSub
+        !forceServer &&
+        ((typeof document !== "undefined" && document.hidden) || hasEvaluateSub)
       ) {
         return;
       }
+      if (forceServer && isSubscribed) setIsRefreshingLive(true);
+
       try {
-        const snap = await get(
-          ref(database, `live_sessions/${selectedTest.id}`),
-        );
-        if (isSubscribed) {
-          setLiveCount(snap.exists() ? Object.keys(snap.val()).length : 0);
+        let shouldCallServer = forceServer;
+        if (!forceServer) {
+          try {
+            const snap = await get(ref(database, `live_sessions/${targetId}`));
+            const agg = aggregateLiveSessions(
+              snap.exists() ? snap.val() : null,
+              Date.now(),
+            );
+            if (isSubscribed) {
+              setLiveTelemetry({
+                testId: targetId,
+                count: agg.liveCount,
+                candidates: agg.candidates,
+              });
+            }
+            if (agg.staleKeys.length > 0) {
+              shouldCallServer = true;
+            }
+          } catch {
+            // Legacy email-owned test or strict RTDB read denial -> fallback to verified server endpoint
+            shouldCallServer = true;
+          }
+        }
+
+        if (shouldCallServer) {
+          const { res, data } = await authFetchJson(
+            "/api/exam/live-telemetry",
+            {
+              testId: targetId,
+              legacyKey: targetLegacyKey,
+            },
+          );
+          if (res.ok && data?.success && isSubscribed) {
+            setLiveTelemetry({
+              testId: targetId,
+              count: Number(data.liveCount) || 0,
+              candidates: Array.isArray(data.candidates) ? data.candidates : [],
+            });
+          }
         }
       } catch {
         /* silent fail */
+      } finally {
+        if (forceServer && isSubscribed) setIsRefreshingLive(false);
       }
     };
+
+    fetchLiveTelemetryRef.current = fetchLiveCount;
 
     const onVisibilityChange = () => {
       if (typeof document !== "undefined" && !document.hidden) {
@@ -744,39 +817,29 @@ export default function ManageTests() {
 
     return () => {
       isSubscribed = false;
+      fetchLiveTelemetryRef.current = null;
       clearInterval(interval);
       if (typeof document !== "undefined") {
         document.removeEventListener("visibilitychange", onVisibilityChange);
       }
     };
-  }, [selectedTest?.id, isOffline, hasEvaluateSub]);
+  }, [selectedTest?.id, selectedTest?.dbKey, isOffline, hasEvaluateSub]);
 
   // Precision single-shot scheduler for upcoming exam open/close/auto-release transitions
-  const nextScheduleMs = useMemo(() => {
-    let earliest = null;
-    for (let i = 0; i < baseTests.length; i++) {
-      const t = baseTests[i];
-      if (!t || t.isDeletedByExaminer) continue;
-      const dates = [t.openDate, t.closeDate, t.expiryDate, t.resultPublishTime];
-      for (let j = 0; j < dates.length; j++) {
-        if (!dates[j]) continue;
-        const ms = new Date(dates[j]).getTime();
-        if (Number.isFinite(ms) && ms > nowTick && (earliest === null || ms < earliest)) {
-          earliest = ms;
-        }
-      }
-    }
-    return earliest;
+  const nextScheduleDelayMs = useMemo(() => {
+    return computeNextScheduleTransitionMs(baseTests, nowTick, {
+      maxDelayMs: 2_147_483_647,
+      includeResultPublish: true,
+    });
   }, [baseTests, nowTick]);
 
   useEffect(() => {
-    if (!nextScheduleMs) return undefined;
-    const delayMs = Math.min(2_147_483_647, Math.max(500, nextScheduleMs - Date.now() + 250));
+    if (nextScheduleDelayMs === null) return undefined;
     const timer = setTimeout(() => {
       setNowTick(Date.now());
-    }, delayMs);
+    }, nextScheduleDelayMs);
     return () => clearTimeout(timer);
-  }, [nextScheduleMs]);
+  }, [nextScheduleDelayMs]);
 
   // Fetch Followers Count on Mount (PRIVACY-SAFE SERVER RECONCILED + RTDB FALLBACK)
   useEffect(() => {
@@ -837,10 +900,23 @@ export default function ManageTests() {
         );
       }
       if (selectedTest?.id && !selectedTest.isLocal) {
+        const refreshTargetId = selectedTest.id;
         tasks.push(
-          get(ref(database, `live_sessions/${selectedTest.id}`)).then((snap) => {
-            setLiveCount(snap.exists() ? Object.keys(snap.val()).length : 0);
-          }),
+          fetchLiveTelemetryRef.current
+            ? fetchLiveTelemetryRef.current({ forceServer: true })
+            : get(ref(database, `live_sessions/${refreshTargetId}`)).then(
+                (snap) => {
+                  const agg = aggregateLiveSessions(
+                    snap.exists() ? snap.val() : null,
+                    Date.now(),
+                  );
+                  setLiveTelemetry({
+                    testId: refreshTargetId,
+                    count: agg.liveCount,
+                    candidates: agg.candidates,
+                  });
+                },
+              ),
         );
         if (selectedTest.isSubsLoaded) {
           tasks.push(
@@ -1010,6 +1086,7 @@ export default function ManageTests() {
         radarNote: updatedTest.radarNote,
         openDate: updatedTest.openDate,
         closeDate: updatedTest.closeDate,
+        expiryDate: updatedTest.expiryDate,
         directEntry: updatedTest.directEntry,
         isActive: updatedTest.isActive,
         released: updatedTest.released,
@@ -1065,20 +1142,21 @@ export default function ManageTests() {
     setIsActionLoading(true);
     try {
       const now = Date.now();
-      const closeTime = t.closeDate ? new Date(t.closeDate).getTime() : null;
-      const openTime = t.openDate ? new Date(t.openDate).getTime() : null;
-
-      let currentStatus = "live";
-      if (t.isActive === false || (closeTime && now > closeTime))
-        currentStatus = "closed";
-      else if (openTime && now < openTime) currentStatus = "upcoming";
+      const closeTime = parseScheduleTimestampMs(resolveCloseDateRaw(t));
+      const openTime = parseScheduleTimestampMs(t.openDate);
+      const currentStatus = getUnifiedExamLifecycleStatus(t, now);
 
       let nextState = currentStatus !== "live";
       let updatedTest = { ...t, isActive: nextState };
 
       if (nextState) {
-        if (closeTime && now > closeTime) updatedTest.closeDate = "";
-        if (openTime && now < openTime) updatedTest.openDate = "";
+        if (Number.isFinite(closeTime) && now > closeTime) {
+          updatedTest.closeDate = "";
+          updatedTest.expiryDate = "";
+        }
+        if (Number.isFinite(openTime) && now < openTime) {
+          updatedTest.openDate = "";
+        }
       }
 
       if (t.isLocal) {
@@ -1406,11 +1484,11 @@ export default function ManageTests() {
         selectedTest.resultVis === "hidden"
           ? "manual"
           : selectedTest.resultVis || "manual",
-      resultPublishTime: selectedTest.resultPublishTime || "",
+      resultPublishTime: toDateTimeLocalValue(selectedTest.resultPublishTime),
       radarVisible: selectedTest.radarVisible || false,
       radarNote: selectedTest.radarNote || "",
-      openDate: selectedTest.openDate || "",
-      closeDate: selectedTest.closeDate || "",
+      openDate: toDateTimeLocalValue(selectedTest.openDate),
+      closeDate: toDateTimeLocalValue(resolveCloseDateRaw(selectedTest)),
       //   NAYA: Direct Entry default OFF
       directEntry: selectedTest.directEntry || false,
       passingMode: selectedTest.passingMode || "none",
@@ -1463,28 +1541,57 @@ export default function ManageTests() {
       }
     }
 
+    const windowCheck = validateScheduleWindow({
+      openDate: editSettingsData.openDate,
+      closeDate: editSettingsData.closeDate,
+      requireFutureClose: false,
+    });
+    if (!windowCheck.valid) {
+      setSysAlert({
+        title: "Invalid Schedule Window",
+        msg: windowCheck.error,
+        type: "warning",
+      });
+      return;
+    }
+
+    let normalizedResultPub = null;
+    if (editSettingsData.resultVis === "scheduled") {
+      normalizedResultPub = toUtcIsoTimestamp(
+        editSettingsData.resultPublishTime,
+      );
+      if (!normalizedResultPub) {
+        setSysAlert({
+          title: "Action Required",
+          msg: "Please set a valid Date & Time for the scheduled result.",
+          type: "warning",
+        });
+        return;
+      }
+    }
+
     setIsActionLoading(true); //Loader chalu
     try {
       const settingsPatch = {
         duration: Number(editSettingsData.duration),
         negMarking: Number(editSettingsData.negMarking),
         resultVis: editSettingsData.resultVis,
-        resultPublishTime:
-          editSettingsData.resultVis === "scheduled"
-            ? editSettingsData.resultPublishTime
-            : null,
+        resultPublishTime: normalizedResultPub,
         radarVisible: editSettingsData.radarVisible,
         radarNote: editSettingsData.radarNote,
-        openDate: editSettingsData.openDate,
-        closeDate: editSettingsData.closeDate,
+        openDate: windowCheck.openIso,
+        closeDate: windowCheck.closeIso,
+        expiryDate: windowCheck.closeIso,
         directEntry: editSettingsData.directEntry,
         passingMode: pMode,
         passingValue: pMode === "none" ? null : Number(pValNum.toFixed(2)),
       };
 
+      // Reactivate intake automatically whenever an upcoming open or future close schedule is configured
+      const nowMs = Date.now();
       if (
-        editSettingsData.closeDate &&
-        new Date(editSettingsData.closeDate) > new Date()
+        (Number.isFinite(windowCheck.closeMs) && windowCheck.closeMs > nowMs) ||
+        (Number.isFinite(windowCheck.openMs) && windowCheck.openMs > nowMs)
       ) {
         settingsPatch.isActive = true;
       }
@@ -1501,10 +1608,10 @@ export default function ManageTests() {
         msg: "Test config, cutoff & schedule updated.",
         type: "success",
       });
-    } catch {
+    } catch (err) {
       setSysAlert({
         title: "Error",
-        msg: "Failed to update settings.",
+        msg: err?.message || "Failed to update settings.",
         type: "error",
       });
     } finally {
@@ -2115,9 +2222,15 @@ export default function ManageTests() {
             {/* Executive Test Command Header */}
             {!modalType && (
               <TestCommandHeader
+                key={selectedTest.id}
                 selectedTest={selectedTest}
                 nowTick={nowTick}
                 liveCount={liveCount}
+                liveCandidates={liveCandidates}
+                isRefreshingLive={isRefreshingLive}
+                onRefreshLive={() =>
+                  fetchLiveTelemetryRef.current?.({ forceServer: true })
+                }
                 copiedCodeId={copiedCodeId}
                 copiedLinkId={copiedLinkId}
                 onCopyCode={handleCopyTestCode}

@@ -6,6 +6,7 @@
 // - Defense-in-depth candidate payload & submission queue sanitizers
 
 import { normalizeSectionRulesMap } from "./studioAlgorithms.js";
+import { parseScheduleTimestampMs, resolveCloseDateRaw } from "./scheduleEngine.js";
 
 export const DRAFT_INDEX_KEY = "examitop_draft_idx_v1";
 export const PENDING_SUBS_KEY = "examitop_pending_subs";
@@ -329,6 +330,70 @@ export function computeExamStats(
     sectionCountsByKey,
     rulesMap,
   };
+}
+
+/**
+ * Pure O(Q) single-pass DSA filter partitioning palette sections & questions
+ * for "all" | "answered" | "marked" | "pending". Returns only matching questions
+ * so low-end devices avoid laying out & painting dimmed non-matching nodes.
+ * @param {Array} sections
+ * @param {"all"|"answered"|"marked"|"pending"} filterMode
+ */
+export function filterPaletteSections(
+  sections,
+  filterMode = "all",
+  maxLimit = Number.POSITIVE_INFINITY,
+) {
+  if (!Array.isArray(sections) || sections.length === 0) {
+    return { sections: [], visibleCount: 0 };
+  }
+  const hasLimit = Number.isFinite(maxLimit) && maxLimit > 0;
+  if ((!filterMode || filterMode === "all") && !hasLimit) {
+    let total = 0;
+    for (let i = 0; i < sections.length; i += 1) {
+      total += sections[i]?.questions?.length || 0;
+    }
+    return { sections, visibleCount: total };
+  }
+
+  const out = [];
+  let visibleCount = 0;
+  let remaining = hasLimit ? maxLimit : Number.POSITIVE_INFINITY;
+
+  for (let i = 0; i < sections.length; i += 1) {
+    const sec = sections[i];
+    const qs = Array.isArray(sec?.questions) ? sec.questions : [];
+    const matched = [];
+
+    for (let j = 0; j < qs.length; j += 1) {
+      const q = qs[j];
+      const ok =
+        filterMode === "answered"
+          ? Boolean(q.answered)
+          : filterMode === "marked"
+            ? Boolean(q.marked)
+            : filterMode === "pending"
+              ? !q.answered
+              : true;
+      if (ok) matched.push(q);
+    }
+
+    if (matched.length > 0) {
+      visibleCount += matched.length;
+      if (remaining > 0) {
+        const sliced =
+          remaining >= matched.length ? matched : matched.slice(0, remaining);
+        remaining -= sliced.length;
+        out.push(
+          sliced.length === qs.length && (!filterMode || filterMode === "all")
+            ? sec
+            : { ...sec, questions: sliced },
+        );
+      }
+    }
+  }
+
+  return { sections: out, visibleCount };
 }
 
 // ---------------------------------------------------------------------------
@@ -1605,22 +1670,9 @@ export function evaluateExamAccessWindow(
     };
   }
 
-  if (testMeta.openDate) {
-    const openMs = Date.parse(String(testMeta.openDate));
-    if (Number.isFinite(openMs) && nowMs < openMs) {
-      return {
-        allowed: false,
-        status: 403,
-        code: "EXAM_NOT_STARTED",
-        message:
-          "Examination Locked: This assessment has not started yet. Please join at the scheduled opening time.",
-      };
-    }
-  }
-
-  const rawClose = testMeta.closeDate || testMeta.expiryDate;
+  const rawClose = resolveCloseDateRaw(testMeta);
   if (rawClose && !allowExpiredDraft) {
-    const closeMs = Date.parse(String(rawClose));
+    const closeMs = parseScheduleTimestampMs(rawClose);
     if (Number.isFinite(closeMs) && nowMs > closeMs) {
       return {
         allowed: false,
@@ -1628,6 +1680,19 @@ export function evaluateExamAccessWindow(
         code: "EXAM_CLOSED",
         message:
           "Assessment Hall Closed: The intake window for this examination has ended.",
+      };
+    }
+  }
+
+  if (testMeta.openDate) {
+    const openMs = parseScheduleTimestampMs(testMeta.openDate);
+    if (Number.isFinite(openMs) && nowMs < openMs) {
+      return {
+        allowed: false,
+        status: 403,
+        code: "EXAM_NOT_STARTED",
+        message:
+          "Examination Locked: This assessment has not started yet. Please join at the scheduled opening time.",
       };
     }
   }

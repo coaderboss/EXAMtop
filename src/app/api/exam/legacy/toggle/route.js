@@ -5,6 +5,7 @@ import {
   isValidFirebaseKey,
 } from "../../../../../lib/authGuard";
 import { invalidateServerExamCache } from "../../../../../lib/serverExamCache";
+import { toUtcIsoTimestamp } from "../../../../../lib/scheduleEngine";
 
 export const dynamic = "force-dynamic";
 
@@ -51,8 +52,27 @@ export async function POST(req) {
       isActive: Boolean(isActive),
     };
 
-    if (closeDate !== undefined) payload.closeDate = closeDate;
-    if (openDate !== undefined) payload.openDate = openDate;
+    if (closeDate !== undefined) {
+      const normClose = toUtcIsoTimestamp(closeDate);
+      if (normClose === null) {
+        return NextResponse.json(
+          { success: false, message: "Invalid closeDate timestamp." },
+          { status: 400 },
+        );
+      }
+      payload.closeDate = normClose;
+      payload.expiryDate = normClose;
+    }
+    if (openDate !== undefined) {
+      const normOpen = toUtcIsoTimestamp(openDate);
+      if (normOpen === null) {
+        return NextResponse.json(
+          { success: false, message: "Invalid openDate timestamp." },
+          { status: 400 },
+        );
+      }
+      payload.openDate = normOpen;
+    }
 
     let resolvedCode = "";
 
@@ -64,8 +84,10 @@ export async function POST(req) {
         const legacyVal = legacySnap.val() || {};
         if (legacyVal.code) resolvedCode = String(legacyVal.code).trim().toUpperCase();
         updates[`tests/${targetLegacyKey}/isActive`] = payload.isActive;
-        if (closeDate !== undefined)
+        if (closeDate !== undefined) {
           updates[`tests/${targetLegacyKey}/closeDate`] = payload.closeDate;
+          updates[`tests/${targetLegacyKey}/expiryDate`] = payload.expiryDate;
+        }
         if (openDate !== undefined)
           updates[`tests/${targetLegacyKey}/openDate`] = payload.openDate;
       }
@@ -83,9 +105,12 @@ export async function POST(req) {
           resolvedCode = String(metaVal.code).trim().toUpperCase();
         }
         updates[`tests_metadata/${targetTestId}/isActive`] = payload.isActive;
-        if (closeDate !== undefined)
+        if (closeDate !== undefined) {
           updates[`tests_metadata/${targetTestId}/closeDate`] =
             payload.closeDate;
+          updates[`tests_metadata/${targetTestId}/expiryDate`] =
+            payload.expiryDate;
+        }
         if (openDate !== undefined)
           updates[`tests_metadata/${targetTestId}/openDate`] = payload.openDate;
       }

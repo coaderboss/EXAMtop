@@ -51,10 +51,10 @@
     "live_sessions": {
       "$testId": {
         ".indexOn": ["roll"],
-        ".read": "auth != null && (root.child('tests_metadata').child($testId).child('creatorUid').val() === auth.uid || root.child('tests_metadata').child($testId).child('uid').val() === auth.uid || root.child('tests').child($testId).child('creatorUid').val() === auth.uid || root.child('tests').child($testId).child('uid').val() === auth.uid || root.child('users').child(auth.uid).child('role').val() === 'admin')",
+        ".read": "auth != null && (root.child('tests_metadata').child($testId).child('creatorUid').val() === auth.uid || root.child('tests_metadata').child($testId).child('uid').val() === auth.uid || root.child('tests').child($testId).child('creatorUid').val() === auth.uid || root.child('tests').child($testId).child('uid').val() === auth.uid || root.child('tests').child($testId).child('email').val() === auth.token.email || root.child('users').child(auth.uid).child('role').val() === 'admin')",
         "$studentUid": {
           ".write": "auth != null && $studentUid === auth.uid",
-          ".validate": "!newData.exists() || (newData.hasChildren(['name', 'roll', 'joinedAt']) && newData.child('name').isString() && newData.child('name').val().length <= 120 && newData.child('roll').isString() && newData.child('roll').val().length <= 64 && newData.child('joinedAt').isString() && newData.child('joinedAt').val().length <= 40)"
+          ".validate": "!newData.exists() || (newData.hasChildren(['name', 'roll', 'joinedAt']) && newData.child('name').isString() && newData.child('name').val().length <= 120 && newData.child('roll').isString() && newData.child('roll').val().length <= 64 && newData.child('joinedAt').isString() && newData.child('joinedAt').val().length <= 48 && (!newData.hasChild('lastPing') || newData.child('lastPing').isNumber()) && (!newData.hasChild('step') || (newData.child('step').isString() && newData.child('step').val().length <= 24)))"
         }
       }
     },

@@ -21,10 +21,14 @@ import {
   MAX_NEGATIVE_MARKING,
   MAX_QUESTIONS_PER_TEST,
   MIN_EXAM_DURATION,
-  isFutureTimestamp,
   validateQuestionFigure,
   validateQuestionItem,
 } from "../../lib/securityValidators";
+import {
+  toUtcIsoTimestamp,
+  toDateTimeLocalValue,
+  validateScheduleWindow,
+} from "../../lib/scheduleEngine";
 import {
   makeQuestionId,
   isQuestionIncomplete,
@@ -83,6 +87,7 @@ export default function CreateTest() {
   const [totalMarks, setTotalMarks] = useState(300);
   const [autoSyncMarks, setAutoSyncMarks] = useState(true);
   const [negMarking, setNegMarking] = useState(0);
+  const [openDate, setOpenDate] = useState("");
   const [expiryDate, setExpiryDate] = useState("");
 
   // Security, Rules & Experience
@@ -330,7 +335,8 @@ export default function CreateTest() {
     setDuration(draft.duration || 60);
     setTotalMarks(draft.totalMarks || 300);
     setNegMarking(draft.negMarking || 0);
-    setExpiryDate(draft.expiryDate || "");
+    setOpenDate(toDateTimeLocalValue(draft.openDate || ""));
+    setExpiryDate(toDateTimeLocalValue(draft.expiryDate || ""));
     setAccess(draft.access || "code");
     setResultVis(draft.resultVis || "instant");
     setScoreVis(draft.scoreVis || "show");
@@ -340,7 +346,7 @@ export default function CreateTest() {
         ? String(draft.passingValue)
         : "",
     );
-    setResultPublishTime(draft.resultPublishTime || "");
+    setResultPublishTime(toDateTimeLocalValue(draft.resultPublishTime || ""));
 
     if (draft.toggles) {
       setAllowChange(draft.toggles.change ?? true);
@@ -486,6 +492,7 @@ export default function CreateTest() {
       duration,
       totalMarks,
       negMarking,
+      openDate,
       expiryDate,
       access,
       resultVis,
@@ -530,6 +537,7 @@ export default function CreateTest() {
     duration,
     totalMarks,
     negMarking,
+    openDate,
     expiryDate,
     access,
     resultVis,
@@ -1125,20 +1133,26 @@ export default function CreateTest() {
       return;
     }
 
-    if (expiryDate && !isFutureTimestamp(expiryDate)) {
+    const scheduleCheck = validateScheduleWindow({
+      openDate,
+      closeDate: expiryDate,
+      requireFutureClose: true,
+    });
+    if (!scheduleCheck.valid) {
       setActiveTab("settings");
       setHasReviewedSettings(true);
       setSysAlert({
-        title: "Invalid Intake Deadline",
-        msg: "Hall intake deadline must be a valid future date and time.",
+        title: "Invalid Schedule Window",
+        msg: scheduleCheck.error,
         type: "warning",
       });
       return;
     }
 
+    let normalizedPubTime = null;
     if (resultVis === "scheduled") {
-      const pubMs = resultPublishTime ? new Date(resultPublishTime).getTime() : NaN;
-      if (!resultPublishTime || !Number.isFinite(pubMs)) {
+      normalizedPubTime = toUtcIsoTimestamp(resultPublishTime);
+      if (!normalizedPubTime) {
         setActiveTab("settings");
         setHasReviewedSettings(true);
         setSysAlert({
@@ -1269,6 +1283,28 @@ export default function CreateTest() {
     const cleanPassingMode = passingMode || "none";
     const parsedPassingNum =
       cleanPassingMode === "none" ? null : Number(passingValue);
+    const saveScheduleCheck = validateScheduleWindow({
+      openDate,
+      closeDate: expiryDate,
+      requireFutureClose: true,
+    });
+    if (!saveScheduleCheck.valid) {
+      isPublishingRef.current = false;
+      setIsProcessingSave(false);
+      setPreFlightModalOpen(false);
+      setActiveTab("settings");
+      setHasReviewedSettings(true);
+      setSysAlert({
+        title: "Invalid Schedule Window",
+        msg: saveScheduleCheck.error,
+        type: "warning",
+      });
+      return;
+    }
+    const normalizedPubTime =
+      resultVis === "scheduled"
+        ? toUtcIsoTimestamp(resultPublishTime) || null
+        : null;
     const testCode = generateCleanCode();
 
     const testMetadata = {
@@ -1280,7 +1316,9 @@ export default function CreateTest() {
       sections: effectiveSections,
       totalMarks: Number(finalMarks),
       negMarking: Number(negMarking),
-      expiryDate,
+      openDate: saveScheduleCheck.openIso,
+      closeDate: saveScheduleCheck.closeIso,
+      expiryDate: saveScheduleCheck.closeIso,
       access,
       resultVis,
       scoreVis,
@@ -1289,7 +1327,7 @@ export default function CreateTest() {
         cleanPassingMode === "none" || !Number.isFinite(parsedPassingNum)
           ? null
           : Number(parsedPassingNum.toFixed(2)),
-      resultPublishTime: resultVis === "scheduled" ? resultPublishTime : null,
+      resultPublishTime: resultVis === "scheduled" ? normalizedPubTime : null,
       allowChange,
       showPalette,
       allowNav,
@@ -1303,7 +1341,7 @@ export default function CreateTest() {
       released: false,
       isActive: true,
       sectionRules: cleanedRules,
-      createdAt: new Date().toLocaleDateString("en-IN"),
+      createdAt: new Date().toISOString(),
       isLocal: isOffline,
       questionCount: qList.length,
       submissionCount: 0,
@@ -2032,6 +2070,8 @@ export default function CreateTest() {
               calculatedExpectedMarks={calculatedExpectedMarks}
               negMarking={negMarking}
               setNegMarking={setNegMarking}
+              openDate={openDate}
+              setOpenDate={setOpenDate}
               expiryDate={expiryDate}
               setExpiryDate={setExpiryDate}
               sectionRules={sectionRules}
@@ -2197,6 +2237,7 @@ export default function CreateTest() {
         resultVis={resultVis}
         resultPublishTime={resultPublishTime}
         scoreVis={scoreVis}
+        openDate={openDate}
         expiryDate={expiryDate}
         isOffline={isOffline}
         isProcessingSave={isProcessingSave}

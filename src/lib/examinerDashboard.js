@@ -2,6 +2,12 @@
 // Pure DSA aggregation, calendar matrix generation, and safe browser helpers
 // for the Examiner Command Dashboard.
 
+import {
+  parseScheduleTimestampMs,
+  resolveCloseDateRaw,
+  getUnifiedExamLifecycleStatus,
+} from "./scheduleEngine.js";
+
 /**
  * Safely write a key to sessionStorage without throwing in restricted storage environments.
  * @param {string} key
@@ -86,19 +92,7 @@ export function getTestSubmissionCount(test) {
  * @returns {"live" | "upcoming" | "closed"}
  */
 export function getTestLifecycleStatus(test, nowMs = Date.now()) {
-  if (!test) return "closed";
-  const openTime = test.openDate ? new Date(test.openDate).getTime() : NaN;
-  const closeRaw = test.closeDate || test.expiryDate;
-  const closeTime = closeRaw ? new Date(closeRaw).getTime() : NaN;
-
-  if (Number.isFinite(openTime) && nowMs < openTime) return "upcoming";
-  if (
-    test.isActive === false ||
-    (Number.isFinite(closeTime) && nowMs > closeTime)
-  ) {
-    return "closed";
-  }
-  return "live";
+  return getUnifiedExamLifecycleStatus(test, nowMs);
 }
 
 /**
@@ -108,13 +102,13 @@ export function getTestLifecycleStatus(test, nowMs = Date.now()) {
  */
 export function resolveTestTimestampMs(test) {
   if (!test) return 0;
-  const created = test.createdAt ? new Date(test.createdAt).getTime() : NaN;
+  const created = parseScheduleTimestampMs(test.createdAt);
   if (Number.isFinite(created) && created > 0) return created;
 
   const numId = Number(test.id);
   if (Number.isFinite(numId) && numId > 1e11) return numId;
 
-  const open = test.openDate ? new Date(test.openDate).getTime() : NaN;
+  const open = parseScheduleTimestampMs(test.openDate);
   if (Number.isFinite(open) && open > 0) return open;
 
   return Number.isFinite(numId) ? numId : 0;
@@ -231,8 +225,8 @@ export function computeDashboardMetrics(tests = [], nowMs = Date.now()) {
 
     // Active Classroom Radar broadcast filter (mirrors student radar 18h post-expiry rule)
     if (t.radarVisible === true || t.radarVisible === "true") {
-      const expiryRaw = t.closeDate || t.expiryDate;
-      const expiryMs = expiryRaw ? new Date(expiryRaw).getTime() : NaN;
+      const expiryRaw = resolveCloseDateRaw(t);
+      const expiryMs = parseScheduleTimestampMs(expiryRaw);
       const stale =
         Number.isFinite(expiryMs) && nowMs - expiryMs > 18 * 60 * 60 * 1000;
       if (!stale && t.isActive !== false) {
@@ -240,17 +234,17 @@ export function computeDashboardMetrics(tests = [], nowMs = Date.now()) {
       }
     }
 
-    // Upcoming schedule grouping by YYYY-M-D calendar key
-    if (t.openDate) {
-      const openDateObj = new Date(t.openDate);
-      const openMs = openDateObj.getTime();
+    // Upcoming schedule grouping by YYYY-M-D calendar key (ignores paused/disabled tests)
+    if (t.openDate && t.isActive !== false) {
+      const openMs = parseScheduleTimestampMs(t.openDate);
       if (Number.isFinite(openMs)) {
+        const openDateObj = new Date(openMs);
         const dayKey = toCalendarDayKey(openDateObj);
         const list = scheduledByDayKey.get(dayKey);
         if (list) list.push(enriched);
         else scheduledByDayKey.set(dayKey, [enriched]);
 
-        if (openMs > nowMs) {
+        if (status === "upcoming") {
           scheduledExams.push(enriched);
         }
       }
@@ -262,12 +256,16 @@ export function computeDashboardMetrics(tests = [], nowMs = Date.now()) {
 
   validTests.sort((a, b) => b._sortTs - a._sortTs);
   scheduledExams.sort(
-    (a, b) => new Date(a.openDate).getTime() - new Date(b.openDate).getTime(),
+    (a, b) =>
+      (parseScheduleTimestampMs(a.openDate) || 0) -
+      (parseScheduleTimestampMs(b.openDate) || 0),
   );
 
   for (const [, list] of scheduledByDayKey) {
     list.sort(
-      (a, b) => new Date(a.openDate).getTime() - new Date(b.openDate).getTime(),
+      (a, b) =>
+        (parseScheduleTimestampMs(a.openDate) || 0) -
+        (parseScheduleTimestampMs(b.openDate) || 0),
     );
   }
 

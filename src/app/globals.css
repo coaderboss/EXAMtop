@@ -2574,13 +2574,28 @@ mjx-container[display="true"]::-webkit-scrollbar {
   position: relative;
 }
 
+/* Low-end device friendly palette grid & isolated momentum scroll */
+.mobile-palette-scroll,
+.desktop-palette-scroll {
+  overscroll-behavior: contain;
+  -webkit-overflow-scrolling: touch;
+  touch-action: pan-y;
+  min-height: 0;
+}
+
+.palette-sec-block {
+  content-visibility: auto;
+  contain-intrinsic-size: auto 120px;
+  contain: layout style;
+}
+
 /* Desktop Specific Layout */
 @media (min-width: 1024px) {
   .split-exam-layout {
     display: grid;
     grid-template-columns: 1fr 340px;
     gap: 1.5rem;
-    height: calc(100vh - 95px);
+    height: calc(100dvh - 88px);
     overflow: hidden;
     min-height: 0;
   }
@@ -2592,6 +2607,8 @@ mjx-container[display="true"]::-webkit-scrollbar {
   }
   .q-area-scroll {
     overflow-y: auto;
+    overscroll-behavior: contain;
+    -webkit-overflow-scrolling: touch;
     padding-right: 15px;
     padding-bottom: 80px;
     height: 100%;

@@ -18,6 +18,8 @@ export default function ExamSettings({
   calculatedExpectedMarks,
   negMarking,
   setNegMarking,
+  openDate,
+  setOpenDate,
   expiryDate,
   setExpiryDate,
   sectionRules,
@@ -232,20 +234,40 @@ export default function ExamSettings({
             />
           </div>
 
-          <div className="sm:col-span-2">
-            <label className="text-xs font-bold text-slate-700 block mb-1.5">
-              Hall Intake Deadline (Close Date &amp; Time)
-            </label>
-            <input
-              type="datetime-local"
-              value={expiryDate}
-              onChange={(e) => setExpiryDate(e.target.value)}
-              className="w-full p-2.5 bg-slate-50 border border-slate-200 rounded-xl text-xs font-bold text-slate-800 outline-none focus:border-blue-500 shadow-2xs"
-            />
-            <p className="text-[11px] text-slate-400 mt-1">
-              New candidates cannot enter after this timestamp. Existing
-              candidates have their full duration.
-            </p>
+          <div className="sm:col-span-2 grid grid-cols-1 sm:grid-cols-2 gap-4 pt-1">
+            {typeof setOpenDate === "function" && (
+              <div>
+                <label className="text-xs font-bold text-slate-700 block mb-1.5">
+                  Scheduled Start Time (Optional)
+                </label>
+                <input
+                  type="datetime-local"
+                  value={openDate || ""}
+                  onChange={(e) => setOpenDate(e.target.value)}
+                  className="w-full p-2.5 bg-slate-50 border border-slate-200 rounded-xl text-xs font-bold text-slate-800 outline-none focus:border-blue-500 shadow-2xs"
+                />
+                <p className="text-[11px] text-slate-400 mt-1">
+                  Leave empty to open immediately, or pick a future time to
+                  list as Upcoming.
+                </p>
+              </div>
+            )}
+
+            <div className={typeof setOpenDate === "function" ? "" : "sm:col-span-2"}>
+              <label className="text-xs font-bold text-slate-700 block mb-1.5">
+                Hall Intake Deadline (Close Date &amp; Time)
+              </label>
+              <input
+                type="datetime-local"
+                value={expiryDate}
+                onChange={(e) => setExpiryDate(e.target.value)}
+                className="w-full p-2.5 bg-slate-50 border border-slate-200 rounded-xl text-xs font-bold text-slate-800 outline-none focus:border-blue-500 shadow-2xs"
+              />
+              <p className="text-[11px] text-slate-400 mt-1">
+                New candidates cannot enter after this timestamp. Existing
+                candidates have their full duration.
+              </p>
+            </div>
           </div>
         </div>
       </div>

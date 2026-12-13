@@ -14,6 +14,7 @@ import {
   enforceFreeTierDoor,
 } from "../../../../lib/freeTierTurnstile";
 import { evaluateExamAccessWindow } from "../../../../lib/examEngine";
+import { isLiveSessionFresh } from "../../../../lib/livePresenceEngine";
 
 export const dynamic = "force-dynamic";
 
@@ -109,8 +110,10 @@ export async function POST(req) {
 
     const body = await req.json().catch(() => null);
     const testId = body?.testId ? String(body.testId).trim() : "";
-    const roll = body?.roll ? String(body.roll).trim().toLowerCase() : "";
-    const candidateName = body?.name ? String(body.name).trim().toLowerCase() : "";
+    const displayRoll = body?.roll ? String(body.roll).trim().slice(0, 64) : "N/A";
+    const displayName = body?.name ? String(body.name).trim().slice(0, 120) : "Student";
+    const roll = displayRoll !== "N/A" ? displayRoll.toLowerCase() : "";
+    const candidateName = displayName.toLowerCase();
     const hasLocalDraft = Boolean(body?.hasLocalDraft);
     if (!testId || /[.#$[\]/]/.test(testId)) {
       return NextResponse.json(
@@ -169,8 +172,10 @@ export async function POST(req) {
           .catch(() => null);
         if (liveSnap?.exists()) {
           const entries = Object.entries(liveSnap.val() || {});
+          const nowCheckMs = Date.now();
           const activeConflict = entries.some(([liveUid, sess]) => {
             if (!sess || liveUid === authResult.callerUid) return false;
+            if (!isLiveSessionFresh(sess, nowCheckMs)) return false;
             return String(sess.name || "").trim().toLowerCase() === candidateName;
           });
           if (activeConflict) {
@@ -220,6 +225,19 @@ export async function POST(req) {
     });
 
     const startedAt = snapshot?.val()?.startedAt || now;
+
+    // Server-guaranteed initial presence stamp (never fails if client RTDB WebSocket/rules lag)
+    await adminDb
+      .ref(`live_sessions/${testId}/${authResult.callerUid}`)
+      .update({
+        name: displayName || "Student",
+        roll: displayRoll || "N/A",
+        joinedAt: new Date(now).toISOString(),
+        lastPing: now,
+        step: "exam",
+      })
+      .catch(() => {});
+
     return NextResponse.json({ success: true, startedAt, serverNow: Date.now() });
   } catch (error) {
     console.error("Exam session start error:", error);

@@ -16,6 +16,7 @@ import { database, auth } from "../../lib/firebase";
 import {
   ref,
   set,
+  update,
   get,
   onDisconnect,
   remove,
@@ -31,6 +32,11 @@ import {
   FREE_TIER_MAX_STUDENTS,
   FREE_TIER_LIMIT_MESSAGE,
 } from "../../lib/billingEngine";
+import { LIVE_HEARTBEAT_INTERVAL_MS } from "../../lib/livePresenceEngine";
+import {
+  parseScheduleTimestampMs,
+  resolveCloseDateRaw,
+} from "../../lib/scheduleEngine";
 import {
   isAnswerFilled,
   formatExamTime,
@@ -1037,49 +1043,149 @@ function StudentPortalContent() {
   // THE BULLETPROOF LIVE PRESENCE ENGINE (stable across exam <-> review transitions)
   const isInActiveExamSession =
     (step === "exam" || step === "review") && Boolean(activeTest);
+  const presenceStepRef = useRef("exam");
+  useEffect(() => {
+    presenceStepRef.current = step === "review" ? "review" : "exam";
+    const target = presenceRefTarget.current;
+    if (
+      isInActiveExamSession &&
+      target &&
+      (typeof navigator === "undefined" || navigator.onLine)
+    ) {
+      update(target, {
+        lastPing: Date.now(),
+        step: presenceStepRef.current,
+      }).catch(() => {});
+    }
+  }, [step, isInActiveExamSession]);
 
   useEffect(() => {
-    if (!sessionUidRef.current) {
-      sessionUidRef.current =
-        currentUser?.uid ||
-        auth.currentUser?.uid ||
-        `guest_${Math.random().toString(36).substr(2, 9)}`;
-    }
+    if (!isInActiveExamSession || !activeTest?.id || activeTest.isLocal) return;
 
-    if (!isInActiveExamSession || !activeTest?.id) return;
+    let cancelled = false;
+    let heartbeatTimer = null;
+    let activePRef = null;
+    let useHttpFallback = false;
 
-    const uid = sessionUidRef.current;
-    const pRef = ref(database, `live_sessions/${activeTest.id}/${uid}`);
-    presenceRefTarget.current = pRef;
-
-    const establishPresence = () => {
+    const pushHttpHeartbeat = async ({ isInitial = false, remove = false } = {}) => {
       if (typeof navigator !== "undefined" && !navigator.onLine) return;
+      try {
+        const { token } = await ensureFirebaseAuthToken(false, 4000);
+        if (!token) return;
+        await fetch("/api/exam/heartbeat", {
+          method: "POST",
+          headers: {
+            "Content-Type": "application/json",
+            Authorization: `Bearer ${token}`,
+          },
+          body: JSON.stringify({
+            testId: activeTest.id,
+            name: String(name || "Student").slice(0, 120),
+            roll: String(roll || "N/A").slice(0, 64),
+            step: presenceStepRef.current,
+            isInitial,
+            remove,
+          }),
+          keepalive: remove,
+        });
+      } catch {
+        /* non-fatal telemetry fallback */
+      }
+    };
+
+    const establishPresence = (uid) => {
+      if (cancelled || !uid || (typeof navigator !== "undefined" && !navigator.onLine)) {
+        return;
+      }
+      if (useHttpFallback) {
+        pushHttpHeartbeat({ isInitial: true });
+        return;
+      }
+      const pRef = ref(database, `live_sessions/${activeTest.id}/${uid}`);
+      activePRef = pRef;
+      presenceRefTarget.current = pRef;
 
       set(pRef, {
-        name: name || "Student",
-        roll: roll || "N/A",
-        joinedAt: new Date().toLocaleTimeString("en-IN"),
+        name: String(name || "Student").slice(0, 120),
+        roll: String(roll || "N/A").slice(0, 64),
+        joinedAt: new Date().toISOString(),
+        lastPing: Date.now(),
+        step: presenceStepRef.current,
       })
         .then(() => {
           onDisconnect(pRef).remove();
         })
-        .catch((err) => console.error("Presence Error", err));
+        .catch(() => {
+          // Seamless fallback to server-authenticated HTTP heartbeat if client RTDB rules/socket fail
+          useHttpFallback = true;
+          pushHttpHeartbeat({ isInitial: true });
+        });
     };
 
-    establishPresence();
+    const sendHeartbeat = () => {
+      if (cancelled || (typeof navigator !== "undefined" && !navigator.onLine)) return;
+      if (typeof document !== "undefined" && document.hidden) return;
 
-    window.addEventListener("online", establishPresence);
+      if (useHttpFallback || !activePRef) {
+        pushHttpHeartbeat({ isInitial: false });
+        return;
+      }
+      update(activePRef, {
+        lastPing: Date.now(),
+        step: presenceStepRef.current,
+      }).catch(() => {
+        useHttpFallback = true;
+        pushHttpHeartbeat({ isInitial: false });
+      });
+    };
 
-    return () => {
-      window.removeEventListener("online", establishPresence);
-      if (presenceRefTarget.current && (typeof navigator === "undefined" || navigator.onLine)) {
-        remove(presenceRefTarget.current).catch(() => {});
-        onDisconnect(presenceRefTarget.current)
-          .cancel()
-          .catch(() => {});
+    const onOnline = () => {
+      const uid = sessionUidRef.current || currentUser?.uid || auth.currentUser?.uid;
+      if (uid) establishPresence(uid);
+    };
+
+    const onVisibility = () => {
+      if (typeof document !== "undefined" && !document.hidden) {
+        sendHeartbeat();
       }
     };
-  }, [isInActiveExamSession, activeTest?.id, name, roll, currentUser?.uid]);
+
+    const bootPresence = async () => {
+      let uid = currentUser?.uid || auth.currentUser?.uid || null;
+      if (!uid) {
+        const res = await ensureFirebaseAuthToken(false, 4000).catch(() => null);
+        uid = res?.user?.uid || auth.currentUser?.uid || null;
+      }
+      if (cancelled || !uid) return;
+      sessionUidRef.current = uid;
+      establishPresence(uid);
+      heartbeatTimer = setInterval(sendHeartbeat, LIVE_HEARTBEAT_INTERVAL_MS);
+    };
+
+    bootPresence();
+    window.addEventListener("online", onOnline);
+    document.addEventListener("visibilitychange", onVisibility);
+
+    return () => {
+      cancelled = true;
+      if (heartbeatTimer) clearInterval(heartbeatTimer);
+      window.removeEventListener("online", onOnline);
+      document.removeEventListener("visibilitychange", onVisibility);
+      const cleanupRef = activePRef || presenceRefTarget.current;
+      presenceRefTarget.current = null;
+      if (typeof navigator === "undefined" || navigator.onLine) {
+        if (cleanupRef && !useHttpFallback) {
+          remove(cleanupRef).catch(() => {});
+          onDisconnect(cleanupRef)
+            .cancel()
+            .catch(() => {});
+        }
+        if (useHttpFallback) {
+          pushHttpHeartbeat({ remove: true });
+        }
+      }
+    };
+  }, [isInActiveExamSession, activeTest?.id, activeTest?.isLocal, name, roll, currentUser?.uid]);
 
   // 3. AUTO-SYNC OFFLINE SUBMISSIONS (Mutex + Safe Storage + Bounded Timeout Retry)
   useEffect(() => {
@@ -1608,14 +1714,30 @@ function StudentPortalContent() {
       );
       const hasLocalDraft = Boolean(detectedDraftStr);
 
-      // 🛡️ INTAKE GATE CLOSURE: Prohibit new admissions once intake deadline expires
-      const rawClose = t.closeDate || t.expiryDate;
+      // 🛡️ INTAKE GATE SCHEDULE & CLOSURE: Prohibit entries before openDate or after closeDate
+      const rawClose = resolveCloseDateRaw(t);
       const isCreator = Boolean(
         currentUser?.uid && t.creatorUid === currentUser.uid,
       );
-      if (rawClose && !isCreator && !hasLocalDraft) {
-        const closeTime = new Date(rawClose).getTime();
-        if (!isNaN(closeTime) && getTrueNow() > closeTime) {
+      if (!isCreator && !allowDemoOnPaused && t.openDate) {
+        const openTime = parseScheduleTimestampMs(t.openDate);
+        if (Number.isFinite(openTime) && getTrueNow() < openTime) {
+          const openLabel = new Date(openTime).toLocaleString("en-IN", {
+            month: "short",
+            day: "numeric",
+            hour: "2-digit",
+            minute: "2-digit",
+          });
+          const msg = `Examination Locked: This assessment is scheduled to open at ${openLabel}.`;
+          if (isAutoJoin) setSysModal({ type: "error", msg });
+          else setJoinError(msg);
+          setIsFetchingTest(false);
+          return;
+        }
+      }
+      if (rawClose && !isCreator && !allowDemoOnPaused && !hasLocalDraft) {
+        const closeTime = parseScheduleTimestampMs(rawClose);
+        if (Number.isFinite(closeTime) && getTrueNow() > closeTime) {
           const msg =
             "Assessment Hall Closed: The intake window for this examination has ended. New candidate entries are no longer permitted.";
           if (isAutoJoin) setSysModal({ type: "error", msg });

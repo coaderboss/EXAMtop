@@ -222,10 +222,24 @@ export async function POST(req) {
     const { activeTestMeta, testQuestions, isLegacy, legacyTestKey } =
       paperBundle;
 
+    // 🛡️ SEC-08: Lookup immutable server start time before window check so candidates who entered
+    // prior to closeDate still get their full duration (`hardExpired` enforces strict cut-off below).
+    let startedAtMs = null;
+    try {
+      const sessSnap = await adminDb
+        .ref(`exam_sessions/${testId}/${callerUid}`)
+        .once("value");
+      if (sessSnap.exists() && Number.isFinite(Number(sessSnap.val()?.startedAt))) {
+        startedAtMs = Number(sessSnap.val().startedAt);
+      }
+    } catch (sessErr) {
+      console.warn("Session timestamp lookup warning:", sessErr);
+    }
+
     // 1.2 Server-Authoritative Exam Access Window (Blocks Paused/Deleted/Unscheduled submissions)
     let accessCheck = evaluateExamAccessWindow(activeTestMeta, {
       callerUid,
-      allowExpiredDraft: Boolean(isOfflineSync),
+      allowExpiredDraft: Boolean(isOfflineSync || Number.isFinite(startedAtMs)),
     });
     if (!accessCheck.allowed) {
       const roleSnap = await adminDb
@@ -236,7 +250,9 @@ export async function POST(req) {
         accessCheck = evaluateExamAccessWindow(activeTestMeta, {
           callerUid,
           isAdmin: true,
-          allowExpiredDraft: Boolean(isOfflineSync),
+          allowExpiredDraft: Boolean(
+            isOfflineSync || Number.isFinite(startedAtMs),
+          ),
         });
       }
     }
@@ -362,19 +378,7 @@ export async function POST(req) {
     const sanitizePayload = (obj) =>
       JSON.parse(JSON.stringify(obj, (k, v) => (v === undefined ? null : v)));
 
-    // 🛡️ SEC-08 FIX: Dual Client + Authoritative Server-Side Exam Duration Enforcement
-    let startedAtMs = null;
-    try {
-      const sessSnap = await adminDb
-        .ref(`exam_sessions/${testId}/${callerUid}`)
-        .once("value");
-      if (sessSnap.exists() && Number.isFinite(Number(sessSnap.val()?.startedAt))) {
-        startedAtMs = Number(sessSnap.val().startedAt);
-      }
-    } catch (sessErr) {
-      console.warn("Session timestamp lookup warning:", sessErr);
-    }
-
+    // Enforce server-verified exam duration limit against already-resolved `startedAtMs`
     const { serverElapsedSeconds, isTimeExceeded, hardExpired } =
       evaluateSubmissionDeadline({
         durationMinutes: activeTestMeta?.duration,
@@ -428,38 +432,52 @@ export async function POST(req) {
         .ref(`tests/${legacyTestKey}/submissions`)
         .push(cleanFinalSub);
 
+      const legacyLiveCleanup = {};
+      const liveTestKey = testId || legacyTestKey;
+      if (liveTestKey && callerUid) {
+        legacyLiveCleanup[`live_sessions/${liveTestKey}/${callerUid}`] = null;
+      }
+      if (liveTestKey && safeUserKey && safeUserKey !== callerUid) {
+        legacyLiveCleanup[`live_sessions/${liveTestKey}/${safeUserKey}`] = null;
+      }
+
       const dashboardRef = adminDb.ref(
         `user_submissions/${safeUserKey}/${testId || legacyTestKey}`,
       );
-      await dashboardRef.set(
-        sanitizePayload({
-          testId: testId || legacyTestKey,
-          legacyTestKey: legacyTestKey,
-          testTitle: activeTestMeta.title || "Untitled Assessment",
-          testCode: activeTestMeta.code || "N/A",
-          subject: activeTestMeta.subject || "General",
-          score: Number(score.toFixed(2)),
-          totalMarks: Number(activeTestMeta.totalMarks || 0),
-          correct: correct,
-          wrong: wrong,
-          skipped: skipped,
-          time: new Date().toLocaleString("en-IN"),
-          timestamp: Date.now(),
-          studentRoll: student.roll || "",
-          studentName: student.name || "",
-          studentKey: safeUserKey,
-          isPublished: false,
-          resultVis: activeTestMeta.resultVis || "instant",
-          scoreVis: activeTestMeta.scoreVis || "show",
-          passingMode: activeTestMeta.passingMode || "none",
-          passingValue: activeTestMeta.passingValue ?? null,
-          resultPublishTime:
-            activeTestMeta.resultVis === "scheduled"
-              ? activeTestMeta.resultPublishTime || null
-              : null,
-          details: cleanFinalSub.details || [],
-        }),
-      );
+      await Promise.all([
+        dashboardRef.set(
+          sanitizePayload({
+            testId: testId || legacyTestKey,
+            legacyTestKey: legacyTestKey,
+            testTitle: activeTestMeta.title || "Untitled Assessment",
+            testCode: activeTestMeta.code || "N/A",
+            subject: activeTestMeta.subject || "General",
+            score: Number(score.toFixed(2)),
+            totalMarks: Number(activeTestMeta.totalMarks || 0),
+            correct: correct,
+            wrong: wrong,
+            skipped: skipped,
+            time: new Date().toLocaleString("en-IN"),
+            timestamp: Date.now(),
+            studentRoll: student.roll || "",
+            studentName: student.name || "",
+            studentKey: safeUserKey,
+            isPublished: false,
+            resultVis: activeTestMeta.resultVis || "instant",
+            scoreVis: activeTestMeta.scoreVis || "show",
+            passingMode: activeTestMeta.passingMode || "none",
+            passingValue: activeTestMeta.passingValue ?? null,
+            resultPublishTime:
+              activeTestMeta.resultVis === "scheduled"
+                ? activeTestMeta.resultPublishTime || null
+                : null,
+            details: cleanFinalSub.details || [],
+          }),
+        ),
+        Object.keys(legacyLiveCleanup).length > 0
+          ? adminDb.ref().update(legacyLiveCleanup).catch(() => {})
+          : Promise.resolve(),
+      ]);
     } else {
       const useRollLock = Boolean(rollKey && rollKey !== "noroll");
       const rollLockRef = useRollLock
@@ -548,6 +566,10 @@ export async function POST(req) {
         ),
         [`tests_metadata/${testId}/submissionCount`]: ServerValue.increment(1),
         [`exam_sessions/${testId}/${callerUid}`]: null,
+        [`live_sessions/${testId}/${callerUid}`]: null,
+        ...(safeUserKey && safeUserKey !== callerUid
+          ? { [`live_sessions/${testId}/${safeUserKey}`]: null }
+          : {}),
       };
 
       await adminDb.ref().update(atomicUpdates);

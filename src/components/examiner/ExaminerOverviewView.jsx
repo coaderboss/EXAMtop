@@ -1,14 +1,19 @@
 // src/components/examiner/ExaminerOverviewView.jsx
 "use client";
-import { memo } from "react";
+import { memo, useState } from "react";
 import { motion } from "framer-motion";
 import { evaluateCutoffStatus } from "../../lib/examEngine";
+import { getUnifiedExamLifecycleStatus } from "../../lib/scheduleEngine";
+import { formatLastSeenAgo } from "../../lib/livePresenceEngine";
 import { getSubjectBadgeStyle } from "./ExaminerVaultView";
 
 export const TestCommandHeader = memo(function TestCommandHeader({
   selectedTest,
   nowTick,
   liveCount,
+  liveCandidates = [],
+  isRefreshingLive = false,
+  onRefreshLive,
   copiedCodeId,
   copiedLinkId,
   onCopyCode,
@@ -16,13 +21,10 @@ export const TestCommandHeader = memo(function TestCommandHeader({
   onOpenProjector,
   onToggleStatus,
 }) {
-  const stClose = selectedTest.closeDate
-    ? new Date(selectedTest.closeDate).getTime()
-    : null;
-  const isLive = !(
-    selectedTest.isActive === false ||
-    (stClose && nowTick > stClose)
-  );
+  const [showLiveDrawer, setShowLiveDrawer] = useState(false);
+  const lifecycleStatus = getUnifiedExamLifecycleStatus(selectedTest, nowTick);
+  const isLive = lifecycleStatus === "live";
+  const isUpcoming = lifecycleStatus === "upcoming";
   const badge = getSubjectBadgeStyle(selectedTest.subject);
   const cutoffRule = evaluateCutoffStatus(
     0,
@@ -131,20 +133,37 @@ export const TestCommandHeader = memo(function TestCommandHeader({
 
         {/* Live Telemetry + Projector + Intake Lock */}
         <div className="flex flex-wrap sm:flex-nowrap items-center gap-2 shrink-0 pt-3 lg:pt-0 border-t lg:border-t-0 border-[#E2E8F0]">
-          {liveCount > 0 ? (
-            <div className="inline-flex items-center gap-1.5 px-3 py-2 rounded-xl bg-emerald-50 text-emerald-800 border border-emerald-200 text-xs font-extrabold">
+          <button
+            type="button"
+            onClick={() => {
+              const next = !showLiveDrawer;
+              setShowLiveDrawer(next);
+              if (next && onRefreshLive) onRefreshLive();
+            }}
+            title="Inspect live active candidates"
+            className={`inline-flex items-center gap-1.5 px-3 py-2 rounded-xl border text-xs font-extrabold transition-all cursor-pointer active:scale-95 touch-manipulation ${
+              liveCount > 0
+                ? "bg-emerald-50 hover:bg-emerald-100 text-emerald-800 border-emerald-200"
+                : "bg-[#EFF3F8] hover:bg-slate-200/70 text-slate-600 border-[#CBD5E1]"
+            }`}
+          >
+            {liveCount > 0 ? (
               <span className="relative flex h-2 w-2">
                 <span className="animate-ping absolute inline-flex h-full w-full rounded-full bg-emerald-400 opacity-75"></span>
                 <span className="relative inline-flex rounded-full h-2 w-2 bg-emerald-500"></span>
               </span>
-              <span>{liveCount} Live</span>
-            </div>
-          ) : (
-            <div className="inline-flex items-center gap-1.5 px-3 py-2 rounded-xl bg-[#EFF3F8] text-slate-600 border border-[#CBD5E1] text-xs font-bold">
+            ) : (
               <span className="w-1.5 h-1.5 rounded-full bg-slate-400"></span>
-              <span>0 Active</span>
-            </div>
-          )}
+            )}
+            <span className="tabular-nums">
+              {liveCount > 0 ? `${liveCount} Live` : "0 Active"}
+            </span>
+            <i
+              className={`ti ${
+                showLiveDrawer ? "ti-chevron-up" : "ti-chevron-down"
+              } text-[11px] opacity-70`}
+            />
+          </button>
 
           <button
             type="button"
@@ -161,14 +180,90 @@ export const TestCommandHeader = memo(function TestCommandHeader({
             className={`inline-flex items-center gap-1.5 px-4 py-2 rounded-xl text-xs font-black transition-all shadow-2xs cursor-pointer active:scale-95 touch-manipulation ${
               isLive
                 ? "bg-rose-50 text-rose-800 border border-rose-200 hover:bg-rose-100"
-                : "bg-emerald-600 text-white hover:bg-emerald-700"
+                : isUpcoming
+                  ? "bg-amber-50 text-amber-800 border border-amber-300 hover:bg-amber-100"
+                  : "bg-emerald-600 text-white hover:bg-emerald-700"
             }`}
           >
-            <i className={`ti ${isLive ? "ti-lock" : "ti-door-enter"} text-sm`} />
-            <span>{isLive ? "Lock Intake" : "Open Intake"}</span>
+            <i
+              className={`ti ${
+                isLive ? "ti-lock" : isUpcoming ? "ti-clock-play" : "ti-door-enter"
+              } text-sm`}
+            />
+            <span>
+              {isLive ? "Lock Intake" : isUpcoming ? "Scheduled (Go Live)" : "Open Intake"}
+            </span>
           </button>
         </div>
       </div>
+
+      {/* Expandable Live Hall Telemetry Strip */}
+      {showLiveDrawer && (
+        <div className="px-4 py-3 sm:px-6 bg-[#F8FAFC] border-t border-[#E2E8F0]">
+          <div className="flex items-center justify-between gap-2 mb-2.5">
+            <div className="flex items-center gap-2 text-xs font-extrabold text-slate-800">
+              <i className="ti ti-activity-heartbeat text-emerald-600 text-sm"></i>
+              <span>Active Exam Hall Telemetry</span>
+              <span className="text-[10px] font-bold px-2 py-0.5 rounded-full bg-white border border-slate-200 text-slate-600 tabular-nums">
+                {liveCount} Verified Active
+              </span>
+            </div>
+            {onRefreshLive && (
+              <button
+                type="button"
+                disabled={isRefreshingLive}
+                onClick={onRefreshLive}
+                className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg bg-white hover:bg-slate-100 border border-slate-200 text-[11px] font-bold text-slate-700 cursor-pointer disabled:opacity-50"
+              >
+                <i
+                  className={`ti ti-refresh text-xs ${
+                    isRefreshingLive ? "animate-spin" : ""
+                  }`}
+                />
+                <span>{isRefreshingLive ? "Syncing" : "Sync"}</span>
+              </button>
+            )}
+          </div>
+
+          {liveCandidates.length === 0 ? (
+            <div className="py-3 px-3 rounded-xl bg-white border border-dashed border-slate-200 text-center text-xs text-slate-500 font-medium">
+              No candidates currently have an active exam heartbeat (sessions expire automatically after 2 min of inactivity).
+            </div>
+          ) : (
+            <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-2 max-h-48 overflow-y-auto pr-0.5">
+              {liveCandidates.map((cand) => (
+                <div
+                  key={cand.uid}
+                  className="px-3 py-2 rounded-xl bg-white border border-slate-200 flex items-center justify-between gap-2"
+                >
+                  <div className="min-w-0">
+                    <div className="text-xs font-bold text-slate-900 truncate">
+                      {cand.name}
+                    </div>
+                    <div className="text-[10.5px] font-mono font-semibold text-slate-500 truncate">
+                      Roll: {cand.roll}
+                    </div>
+                  </div>
+                  <div className="flex flex-col items-end shrink-0">
+                    <span
+                      className={`px-1.5 py-0.5 rounded text-[9.5px] font-extrabold uppercase ${
+                        cand.step === "review"
+                          ? "bg-amber-50 text-amber-700 border border-amber-200"
+                          : "bg-emerald-50 text-emerald-700 border border-emerald-200"
+                      }`}
+                    >
+                      {cand.step === "review" ? "Reviewing" : "Writing"}
+                    </span>
+                    <span className="text-[10px] text-slate-400 font-semibold mt-0.5 tabular-nums">
+                      {formatLastSeenAgo(cand.ageMs)}
+                    </span>
+                  </div>
+                </div>
+              ))}
+            </div>
+          )}
+        </div>
+      )}
     </div>
   );
 });

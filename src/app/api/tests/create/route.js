@@ -14,6 +14,11 @@ import {
 import { invalidateServerExamCache } from "../../../../lib/serverExamCache";
 import { extractClientIp } from "../../../../lib/authGuard";
 import { SlidingWindowRateLimiter } from "../../../../lib/authBootstrapEngine";
+import {
+  toUtcIsoTimestamp,
+  resolveCloseDateRaw,
+  validateScheduleWindow,
+} from "../../../../lib/scheduleEngine";
 
 export const dynamic = "force-dynamic";
 
@@ -261,6 +266,27 @@ export async function POST(req) {
     testMetadata.tokenType = testTokenType;
     testMetadata.creatorUid = uid;
     testMetadata.isLocal = false;
+
+    // Normalize all schedule timestamps to unambiguous UTC ISO-8601 and sync closeDate/expiryDate
+    const winNorm = validateScheduleWindow({
+      openDate: testMetadata.openDate || "",
+      closeDate: resolveCloseDateRaw(testMetadata),
+      requireFutureClose: true,
+    });
+    if (!winNorm.valid) {
+      return NextResponse.json({ error: winNorm.error }, { status: 400 });
+    }
+    testMetadata.openDate = winNorm.openIso;
+    testMetadata.closeDate = winNorm.closeIso;
+    testMetadata.expiryDate = winNorm.closeIso;
+    if (testMetadata.resultVis === "scheduled") {
+      testMetadata.resultPublishTime =
+        toUtcIsoTimestamp(testMetadata.resultPublishTime) || null;
+    } else {
+      testMetadata.resultPublishTime = null;
+    }
+    const normCreatedIso = toUtcIsoTimestamp(testMetadata.createdAt);
+    testMetadata.createdAt = normCreatedIso || new Date().toISOString();
 
     // Sanitize sectionRules keys against Firebase RTDB forbidden chars (., #, $, [, ], /)
     if (

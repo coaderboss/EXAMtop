@@ -3,6 +3,13 @@
  * Strict Client & Server Input/Payload Validators for ExamiTop Studio.
  */
 
+import {
+  parseScheduleTimestampMs,
+  toUtcIsoTimestamp,
+  resolveCloseDateRaw,
+  validateScheduleWindow,
+} from "./scheduleEngine.js";
+
 export const MAX_JSON_FILE_BYTES = 2 * 1024 * 1024; // 2 MB max JSON upload
 export const MAX_QUESTIONS_PER_TEST = 500;
 export const MAX_FIGURE_DATA_BYTES = 350 * 1024; // ~350 KB max per diagram payload
@@ -112,8 +119,8 @@ export function isValidTestId(id) {
 }
 
 export function isFutureTimestamp(dateStr) {
-  if (!dateStr || typeof dateStr !== "string") return false;
-  const ms = new Date(dateStr).getTime();
+  if (dateStr === null || dateStr === undefined || dateStr === "") return false;
+  const ms = parseScheduleTimestampMs(dateStr);
   return Number.isFinite(ms) && ms > Date.now();
 }
 
@@ -224,8 +231,19 @@ export function validatePublishMetadata(meta) {
   if (!Number.isFinite(neg) || neg < 0 || neg > MAX_NEGATIVE_MARKING) {
     return `Negative marking penalty must be between 0 and ${MAX_NEGATIVE_MARKING}.`;
   }
-  if (meta.expiryDate && !isFutureTimestamp(meta.expiryDate)) {
-    return "Hall intake deadline must be a valid future date and time.";
+  const scheduleCheck = validateScheduleWindow({
+    openDate: meta.openDate || "",
+    closeDate: resolveCloseDateRaw(meta),
+    requireFutureClose: true,
+  });
+  if (!scheduleCheck.valid) {
+    return scheduleCheck.error;
+  }
+  if (meta.resultVis === "scheduled") {
+    const pubIso = toUtcIsoTimestamp(meta.resultPublishTime);
+    if (!pubIso) {
+      return "Scheduled result publish time must be a valid date and time.";
+    }
   }
   if (meta.passingMode !== undefined && meta.passingMode !== "none") {
     const mode = String(meta.passingMode);

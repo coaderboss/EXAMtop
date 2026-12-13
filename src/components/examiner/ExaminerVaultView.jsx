@@ -3,6 +3,7 @@
 import { memo, useMemo } from "react";
 import { motion, AnimatePresence } from "framer-motion";
 import { evaluateCutoffStatus } from "../../lib/examEngine";
+import { getUnifiedExamLifecycleStatus } from "../../lib/scheduleEngine";
 
 export function getSubjectBadgeStyle(subject) {
   const s = (subject || "").toLowerCase();
@@ -40,16 +41,7 @@ export function getSubjectBadgeStyle(subject) {
 }
 
 function getTestLifecycle(t, nowMs) {
-  const openTime = t.openDate ? new Date(t.openDate).getTime() : null;
-  const closeTime = t.closeDate
-    ? new Date(t.closeDate).getTime()
-    : t.expiryDate
-      ? new Date(t.expiryDate).getTime()
-      : null;
-
-  if (openTime && nowMs < openTime) return "upcoming";
-  if (t.isActive === false || (closeTime && nowMs > closeTime)) return "closed";
-  return "live";
+  return getUnifiedExamLifecycleStatus(t, nowMs);
 }
 
 function getTestSubCount(t) {

@@ -6,7 +6,12 @@
  * - Compatible with both Server API routes (Node) and React 19 Compiler components
  */
 
-const MAX_TIMER_DELAY_MS = 21_600_000; // 6h cap prevents 32-bit setTimeout overflow
+import {
+  parseScheduleTimestampMs,
+  getUnifiedExamLifecycleStatus,
+  computeNextScheduleTransitionMs,
+} from "./scheduleEngine.js";
+
 const DAY_MS = 86_400_000;
 const HOUR_MS = 3_600_000;
 const MINUTE_MS = 60_000;
@@ -15,18 +20,7 @@ const MINUTE_MS = 60_000;
  * Parses an ISO string or numeric epoch into finite milliseconds, or NaN if invalid.
  */
 export function parseRadarTimestampMs(value) {
-  if (value === null || value === undefined || value === "") return Number.NaN;
-  if (typeof value === "number") {
-    return Number.isFinite(value) && value > 0 ? value : Number.NaN;
-  }
-  const str = String(value).trim();
-  if (!str) return Number.NaN;
-  if (/^\d{10,13}$/.test(str)) {
-    const n = Number(str);
-    return str.length === 10 ? n * 1000 : n;
-  }
-  const parsed = Date.parse(str);
-  return Number.isFinite(parsed) && parsed > 0 ? parsed : Number.NaN;
+  return parseScheduleTimestampMs(value);
 }
 
 /**
@@ -42,17 +36,7 @@ export function normalizeEducatorLookupCode(raw) {
  * Computes lifecycle status ("upcoming" | "live" | "closed") deterministically against `nowMs`.
  */
 export function getRadarExamStatus(test, nowMs = Date.now()) {
-  if (!test || typeof test !== "object") return "closed";
-  if (test.isActive === false) return "closed";
-  const openMs = parseRadarTimestampMs(test.openDate);
-  if (!Number.isNaN(openMs) && nowMs < openMs) {
-    return "upcoming";
-  }
-  const closeMs = parseRadarTimestampMs(test.closeDate || test.expiryDate);
-  if (!Number.isNaN(closeMs) && nowMs > closeMs) {
-    return "closed";
-  }
-  return "live";
+  return getUnifiedExamLifecycleStatus(test, nowMs);
 }
 
 /**
@@ -87,29 +71,9 @@ export function formatRadarCountdown(target, nowMs = Date.now()) {
  * Returns null when no future transitions exist; caps wait at 6 hours to prevent 32-bit timer overflow.
  */
 export function computeRadarNextTransitionMs(tests, nowMs = Date.now()) {
-  if (!Array.isArray(tests) || tests.length === 0) return null;
-
-  let minDeltaMs = Number.POSITIVE_INFINITY;
-  for (let i = 0; i < tests.length; i += 1) {
-    const t = tests[i];
-    if (!t || typeof t !== "object") continue;
-
-    const openMs = parseRadarTimestampMs(t.openDate);
-    if (!Number.isNaN(openMs) && openMs > nowMs) {
-      const delta = openMs - nowMs;
-      if (delta < minDeltaMs) minDeltaMs = delta;
-    }
-
-    const closeMs = parseRadarTimestampMs(t.closeDate || t.expiryDate);
-    if (!Number.isNaN(closeMs) && closeMs > nowMs) {
-      const delta = closeMs - nowMs;
-      if (delta < minDeltaMs) minDeltaMs = delta;
-    }
-  }
-
-  if (!Number.isFinite(minDeltaMs)) return null;
-  // +50ms buffer ensures timer callback runs strictly after boundary
-  return Math.max(1000, Math.min(minDeltaMs + 50, MAX_TIMER_DELAY_MS));
+  return computeNextScheduleTransitionMs(tests, nowMs, {
+    includeResultPublish: false,
+  });
 }
 
 /**
