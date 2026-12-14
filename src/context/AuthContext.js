@@ -152,23 +152,31 @@ export const AuthProvider = ({ children }) => {
             ...options,
           };
 
-          const res = await fetch('/api/auth/bootstrap', {
-            method: 'POST',
-            headers: {
-              'Content-Type': 'application/json',
-              Authorization: `Bearer ${idToken}`,
-            },
-            body: JSON.stringify({
-              action,
-              intendedRole: mergedMeta.intendedRole || 'student',
-              displayName: mergedMeta.displayName || firebaseUser.displayName || '',
-              college: mergedMeta.college || '',
-              rollNo: mergedMeta.rollNo || '',
-              lockProfileImmediately: Boolean(mergedMeta.lockProfileImmediately),
-              legalName: options.legalName,
-              identifier: options.identifier,
-            }),
-          });
+          const controller = new AbortController();
+          const fetchTimer = setTimeout(() => controller.abort(), 7500);
+          let res;
+          try {
+            res = await fetch('/api/auth/bootstrap', {
+              method: 'POST',
+              signal: controller.signal,
+              headers: {
+                'Content-Type': 'application/json',
+                Authorization: `Bearer ${idToken}`,
+              },
+              body: JSON.stringify({
+                action,
+                intendedRole: mergedMeta.intendedRole || 'student',
+                displayName: mergedMeta.displayName || firebaseUser.displayName || '',
+                college: mergedMeta.college || '',
+                rollNo: mergedMeta.rollNo || '',
+                lockProfileImmediately: Boolean(mergedMeta.lockProfileImmediately),
+                legalName: options.legalName,
+                identifier: options.identifier,
+              }),
+            });
+          } finally {
+            clearTimeout(fetchTimer);
+          }
 
           const data = await res.json().catch(() => ({}));
           if (!res.ok || !data?.success) {

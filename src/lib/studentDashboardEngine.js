@@ -139,6 +139,8 @@ export function buildStudentHistoryRecord({
       sub.time ||
       (timestamp > 0 ? new Date(timestamp).toLocaleString("en-IN") : "Recent"),
     timestamp,
+    timeTaken: sub.timeTaken || null,
+    serverElapsedSeconds: Number(sub.serverElapsedSeconds) || 0,
     isVisible,
     scoreHidden,
     canShowScore,
@@ -219,6 +221,10 @@ export function buildVaultResultEntry({
         sub.time ||
         (timestamp > 0 ? new Date(timestamp).toLocaleString("en-IN") : "Recent"),
       timestamp,
+      timeTaken: canShowScore ? sub.timeTaken || null : null,
+      serverElapsedSeconds: canShowScore
+        ? Number(sub.serverElapsedSeconds) || 0
+        : 0,
       correct: canShowScore ? Number(sub.correct || 0) : 0,
       wrong: canShowScore ? Number(sub.wrong || 0) : 0,
       skipped: canShowScore ? Number(sub.skipped || 0) : 0,
@@ -226,7 +232,13 @@ export function buildVaultResultEntry({
       roll: sub.studentRoll || sub.roll || null,
       studentKey: sub.studentKey || (dbKey ? String(dbKey) : String(testId)),
       ...(includeDetails && canShowScore
-        ? { details: Array.isArray(sub.details) ? sub.details : [] }
+        ? {
+            details: Array.isArray(sub.details) ? sub.details : [],
+            ...(sub.timeSpentPerQuestion &&
+            typeof sub.timeSpentPerQuestion === "object"
+              ? { timeSpentPerQuestion: sub.timeSpentPerQuestion }
+              : {}),
+          }
         : {}),
     },
     canView: isVisible,

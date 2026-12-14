@@ -35,7 +35,7 @@ import { resolveExaminerTokenState } from "../../lib/billingEngine";
 
 export default function ExaminerDashboard() {
   const { currentUser, userRole, loading: authLoading } = useAuth();
-  const { fetchMyTests, tests } = useData();
+  const { fetchMyTests, tests, loadingData } = useData();
   const router = useRouter();
 
   const [tokens, setTokens] = useState({
@@ -79,11 +79,15 @@ export default function ExaminerDashboard() {
     if (!uid) return;
     beginSync("dashboard_profile");
     try {
+      const rtdbSnapPromise = Promise.race([
+        get(ref(database, `users/${uid}`)).catch(() => null),
+        new Promise((resolve) => setTimeout(() => resolve(null), 4500)),
+      ]);
       const [snap, followerRes] = await Promise.all([
-        get(ref(database, `users/${uid}`)),
+        rtdbSnapPromise,
         authFetchJson("/api/examiner/followers-count", {}).catch(() => null),
       ]);
-      if (snap.exists()) {
+      if (snap && snap.exists()) {
         const data = snap.val();
         const serverFollowerCount =
           followerRes?.res?.ok &&
@@ -125,6 +129,11 @@ export default function ExaminerDashboard() {
     let rafId = 0;
     const uid = currentUser.uid;
 
+    // Safety ceiling guarantees Dashboard skeleton never stays stuck forever
+    const failsafeTimer = setTimeout(() => {
+      if (!isCancelled) setIsFetching(false);
+    }, 8500);
+
     Promise.resolve().then(() => {
       if (isCancelled) return;
 
@@ -161,18 +170,21 @@ export default function ExaminerDashboard() {
         }
       }
 
-      if (cachedProfile || getSwrCache(uid, "examiner_tests")) {
+      const cachedTests = getSwrCache(uid, "examiner_tests");
+      if (cachedProfile || Array.isArray(cachedTests)) {
         setIsFetching(false);
       }
 
       syncDashboardProfile(uid);
       fetchMyTests(uid).finally(() => {
+        clearTimeout(failsafeTimer);
         if (!isCancelled) setIsFetching(false);
       });
     });
 
     return () => {
       isCancelled = true;
+      clearTimeout(failsafeTimer);
       if (rafId && typeof window !== "undefined") {
         window.cancelAnimationFrame(rafId);
       }
@@ -276,7 +288,10 @@ export default function ExaminerDashboard() {
   }, []);
 
   // Gate 1: Auth loading or initial hydration
-  if (authLoading || (isAuthorized && isFetching && tests.length === 0)) {
+  if (
+    authLoading ||
+    (isAuthorized && isFetching && loadingData && tests.length === 0)
+  ) {
     return <DashboardSkeleton />;
   }
 

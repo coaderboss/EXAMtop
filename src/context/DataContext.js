@@ -18,6 +18,7 @@ import {
   equalTo,
 } from "firebase/database";
 import { useAuth } from "./AuthContext";
+import { authFetchJson } from "../lib/authFetch";
 import {
   beginSync,
   endSync,
@@ -34,6 +35,23 @@ const DataContext = createContext();
 const examinerInflightFetches = new Map();
 const LEGACY_EMPTY_MARKER_KEY = "examitop_legacy_empty_v1";
 const LEGACY_EMPTY_TTL_MS = 10 * 60 * 1000;
+const RTDB_QUERY_TIMEOUT_MS = 4500;
+const API_FALLBACK_TIMEOUT_MS = 7500;
+
+function withBoundedTimeout(promise, ms, label) {
+  let timerId = null;
+  return Promise.race([
+    promise,
+    new Promise((_, reject) => {
+      timerId = setTimeout(
+        () => reject(new Error(`${label || "Query"} timed out after ${ms}ms`)),
+        ms,
+      );
+    }),
+  ]).finally(() => {
+    if (timerId) clearTimeout(timerId);
+  });
+}
 
 const testFingerprint = (t) =>
   `${t?.id ?? ""}|${t?.title ?? ""}|${t?.submissionCount ?? 0}|${Boolean(t?.released)}|${t?.isActive !== false}|${t?.totalMarks ?? ""}|${t?.questionCount ?? 0}|${t?.resultVis ?? ""}|${t?.radarVisible ? 1 : 0}|${t?.expiryDate ?? ""}|${t?.passingMode ?? ""}|${t?.passingValue ?? ""}|${t?.ranksPublished ? 1 : 0}|${t?.scoreVis ?? ""}|${t?.negMarking ?? 0}|${t?.openDate ?? ""}|${t?.closeDate ?? ""}|${t?.isPhase3 ? 1 : 0}|${t?.isDeletedByExaminer ? 1 : 0}`;
@@ -103,6 +121,7 @@ export const DataProvider = ({ children }) => {
   const testsRef = useRef(tests);
   const legacyTestsRef = useRef([]);
   const activeUidRef = useRef(null);
+  const blockingSpinnersRef = useRef(0);
 
   useEffect(() => {
     testsRef.current = tests;
@@ -118,72 +137,126 @@ export const DataProvider = ({ children }) => {
   const performNetworkFetch = useCallback(
     async (uid, { showBlockingSpinner = false } = {}) => {
       if (!uid) return [];
-      return runCoalesced(examinerInflightFetches, uid, async () => {
-        if (showBlockingSpinner) setLoadingData(true);
-        beginSync("examiner_tests");
+      const countedSpinner = Boolean(showBlockingSpinner);
+      if (countedSpinner) {
+        blockingSpinnersRef.current += 1;
+        setLoadingData(true);
+      }
 
-        try {
-          const qMeta = query(
-            ref(database, "tests_metadata"),
-            orderByChild("creatorUid"),
-            equalTo(uid),
-          );
+      try {
+        return await runCoalesced(examinerInflightFetches, uid, async () => {
+          beginSync("examiner_tests");
 
-          if (isLegacyKnownEmpty(uid)) {
-            const metaSnap = await get(qMeta);
-            const newTests = metaSnap.exists()
-              ? Object.values(metaSnap.val()).filter(Boolean)
-              : [];
-            legacyTestsRef.current = [];
-            const merged = mergeExaminerTests(newTests, []);
-            if (activeUidRef.current === uid) {
-              applyMergedTests(uid, merged);
-            }
-            return merged;
-          }
+          try {
+            const qMeta = query(
+              ref(database, "tests_metadata"),
+              orderByChild("creatorUid"),
+              equalTo(uid),
+            );
 
-          const qOld = query(
-            ref(database, "tests"),
-            orderByChild("creatorUid"),
-            equalTo(uid),
-          );
-
-          const [metaRes, oldRes] = await Promise.allSettled([
-            get(qMeta),
-            get(qOld),
-          ]);
-
-          const newTests =
-            metaRes.status === "fulfilled" && metaRes.value.exists()
-              ? Object.values(metaRes.value.val()).filter(Boolean)
-              : [];
-
-          let oldTests = [];
-          if (oldRes.status === "fulfilled") {
-            if (oldRes.value.exists()) {
-              oldTests = normalizeLegacyTests(
-                Object.values(oldRes.value.val()).filter(Boolean),
+            if (isLegacyKnownEmpty(uid)) {
+              const metaSnap = await withBoundedTimeout(
+                get(qMeta),
+                RTDB_QUERY_TIMEOUT_MS,
+                "tests_metadata",
               );
+              const newTests = metaSnap.exists()
+                ? Object.values(metaSnap.val()).filter(Boolean)
+                : [];
+              legacyTestsRef.current = [];
+              const merged = mergeExaminerTests(newTests, []);
+              if (activeUidRef.current === uid) {
+                applyMergedTests(uid, merged);
+              }
+              return merged;
             }
-            markLegacyEmptyState(uid, oldTests.length === 0);
-          } else if (oldRes.status === "rejected") {
-            console.warn("Legacy tests query bypassed:", oldRes.reason);
-          }
 
-          legacyTestsRef.current = oldTests;
-          const merged = mergeExaminerTests(newTests, oldTests);
-          if (activeUidRef.current === uid) {
-            applyMergedTests(uid, merged);
+            const qOld = query(
+              ref(database, "tests"),
+              orderByChild("creatorUid"),
+              equalTo(uid),
+            );
+
+            const [metaRes, oldRes] = await Promise.allSettled([
+              withBoundedTimeout(
+                get(qMeta),
+                RTDB_QUERY_TIMEOUT_MS,
+                "tests_metadata",
+              ),
+              withBoundedTimeout(get(qOld), RTDB_QUERY_TIMEOUT_MS, "tests"),
+            ]);
+
+            if (metaRes.status === "fulfilled") {
+              const newTests = metaRes.value.exists()
+                ? Object.values(metaRes.value.val()).filter(Boolean)
+                : [];
+
+              let oldTests = [];
+              if (oldRes.status === "fulfilled") {
+                if (oldRes.value.exists()) {
+                  oldTests = normalizeLegacyTests(
+                    Object.values(oldRes.value.val()).filter(Boolean),
+                  );
+                }
+                markLegacyEmptyState(uid, oldTests.length === 0);
+              } else {
+                console.warn("Legacy tests query bypassed:", oldRes.reason);
+              }
+
+              legacyTestsRef.current = oldTests;
+              const merged = mergeExaminerTests(newTests, oldTests);
+              if (activeUidRef.current === uid) {
+                applyMergedTests(uid, merged);
+              }
+              return merged;
+            }
+
+            // RTDB WebSocket stalled or rejected -> authoritative server Admin SDK fallback
+            throw metaRes.reason || new Error("RTDB metadata query failed");
+          } catch (rtdbError) {
+            console.warn(
+              "RTDB fetch stalled/failed, falling back to /api/examiner/tests:",
+              rtdbError?.message || rtdbError,
+            );
+            const controller = new AbortController();
+            const abortTimer = setTimeout(
+              () => controller.abort(),
+              API_FALLBACK_TIMEOUT_MS,
+            );
+            try {
+              const { res, data } = await authFetchJson(
+                "/api/examiner/tests",
+                {},
+                { signal: controller.signal },
+              );
+              if (res.ok && data?.success && Array.isArray(data.tests)) {
+                const merged = data.tests;
+                if (activeUidRef.current === uid) {
+                  applyMergedTests(uid, merged);
+                }
+                return merged;
+              }
+            } catch (apiErr) {
+              console.error("Fallback /api/examiner/tests error:", apiErr);
+            } finally {
+              clearTimeout(abortTimer);
+            }
+            return testsRef.current;
+          } finally {
+            endSync("examiner_tests", true);
           }
-          return merged;
-        } catch (error) {
-          console.error("Error fetching metadata:", error);
-          return testsRef.current;
-        } finally {
-          if (showBlockingSpinner) setLoadingData(false);
-          endSync("examiner_tests", true);
+        });
+      } finally {
+        if (countedSpinner) {
+          blockingSpinnersRef.current = Math.max(
+            0,
+            blockingSpinnersRef.current - 1,
+          );
+          if (blockingSpinnersRef.current === 0) {
+            setLoadingData(false);
+          }
         }
-      });
+      }
     },
     [applyMergedTests],
   );
@@ -253,10 +326,11 @@ export const DataProvider = ({ children }) => {
       activeUidRef.current = uid;
 
       const cached = !force ? getSwrCache(uid, "examiner_tests") : null;
-      if (Array.isArray(cached) && cached.length > 0) {
+      if (Array.isArray(cached)) {
         if (hasCollectionChanged(testsRef.current, cached, testFingerprint)) {
           setTests(cached);
         }
+        setLoadingData(false);
         // Revalidate quietly in background while returning cached snapshot immediately (<1ms)
         void performNetworkFetch(uid, { showBlockingSpinner: false });
         return cached;

@@ -77,7 +77,7 @@ function printScorecardPdf(test, sub, analytics, leaderboardData, formatQTime) {
       <div class="box"><div class="lbl">Accuracy</div><div class="val">${acc}%</div></div>
       <div class="box"><div class="lbl">Correct / Wrong</div><div class="val">${sub.correct} / ${sub.wrong}</div></div>
       <div class="box"><div class="lbl">Positive / Penalty</div><div class="val">+${analytics.positiveMarks} / -${analytics.negativePenalty}</div></div>
-      <div class="box"><div class="lbl">${test.ranksPublished && leaderboardData.rank ? "Class Rank" : "Total Time"}</div><div class="val">${test.ranksPublished && leaderboardData.rank ? `#${leaderboardData.rank} / ${leaderboardData.totalParticipants}` : escapeHtmlText(formatQTime(analytics.totalTimeFromQs) || sub.timeTaken)}</div></div>
+      <div class="box"><div class="lbl">${test.ranksPublished && leaderboardData.rank ? "Class Rank" : "Total Time"}</div><div class="val">${test.ranksPublished && leaderboardData.rank ? `#${leaderboardData.rank} / ${leaderboardData.totalParticipants}` : escapeHtmlText(analytics.totalTimeFromQs > 0 ? formatQTime(analytics.totalTimeFromQs) : (sub.timeTaken && sub.timeTaken !== "00:00" ? sub.timeTaken : (Number(sub.serverElapsedSeconds) > 0 ? formatQTime(Number(sub.serverElapsedSeconds)) : "00s")))}</div></div>
     </div>
     ${secRows ? `<h3 style="font-size:13px;text-transform:uppercase;color:#334155;margin:12px 0 6px">Section Breakdown</h3>
     <table><thead><tr><th>Section</th><th>Correct / Total</th><th>Time Spent</th><th>Score</th></tr></thead><tbody>${secRows}</tbody></table>` : ""}
@@ -146,7 +146,12 @@ const ResultDetailView = memo(function ResultDetailView({
       : 0;
   const attemptRate = attemptRateNum.toFixed(1);
 
-  let displayTimeStr = sub.timeTaken || "00s";
+  let displayTimeStr =
+    sub.timeTaken && sub.timeTaken !== "00:00"
+      ? sub.timeTaken
+      : Number(sub.serverElapsedSeconds) > 0
+        ? formatQTime(Number(sub.serverElapsedSeconds))
+        : "00s";
   if (sectionFilter === "all_sections") {
     if (analytics.totalTimeFromQs > 0) {
       displayTimeStr = formatQTime(analytics.totalTimeFromQs);

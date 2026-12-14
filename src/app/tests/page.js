@@ -444,21 +444,27 @@ export default function ManageTests() {
     };
   }, []);
 
-  //  THE FIX 1: Sirf apne tests fetch karo (With Anti-Flicker SWR Logic)
+  //  THE FIX 1: Sirf apne tests fetch karo (With Anti-Flicker SWR + Failsafe Ceiling)
   useEffect(() => {
     let cancelled = false;
+    let failsafeTimer = null;
     if (
       isMounted &&
       !isOffline &&
       currentUser?.uid &&
       (userRole === "examiner" || userRole === "admin")
     ) {
+      failsafeTimer = setTimeout(() => {
+        if (!cancelled) setIsInitialLoad(false);
+      }, 8500);
+
       if (initialTestsCountRef.current > 0) {
         Promise.resolve().then(() => {
           if (!cancelled) setIsInitialLoad(false);
         });
       }
       fetchMyTestsRef.current(currentUser.uid).finally(() => {
+        if (failsafeTimer) clearTimeout(failsafeTimer);
         if (!cancelled) setIsInitialLoad(false);
       });
     } else if (isMounted) {
@@ -468,6 +474,7 @@ export default function ManageTests() {
     }
     return () => {
       cancelled = true;
+      if (failsafeTimer) clearTimeout(failsafeTimer);
     };
   }, [isMounted, isOffline, currentUser?.uid, userRole]);
 

@@ -5,6 +5,7 @@ import { adminDb } from "../../../lib/firebaseAdmin";
 import { verifyCaller, extractClientIp } from "../../../lib/authGuard";
 import { SlidingWindowRateLimiter } from "../../../lib/authBootstrapEngine";
 import {
+  formatExamTime,
   gradeTestSubmission,
   evaluateExamAccessWindow,
   evaluateSubmissionDeadline,
@@ -403,6 +404,15 @@ export async function POST(req) {
       ? cheatLogs.slice(0, 50)
       : [];
 
+    const cleanTimeTakenRaw =
+      typeof timeTaken === "string" ? timeTaken.trim().slice(0, 20) : "";
+    const resolvedTimeTaken =
+      cleanTimeTakenRaw && cleanTimeTakenRaw !== "00:00"
+        ? cleanTimeTakenRaw
+        : serverElapsedSeconds > 0
+          ? formatExamTime(serverElapsedSeconds)
+          : cleanTimeTakenRaw || "00:00";
+
     // 3. SECURE PAYLOAD PUSH (Atomic Transaction to prevent Race Conditions)
     const finalSub = {
       uid: callerUid,
@@ -417,7 +427,7 @@ export async function POST(req) {
       timestamp: Date.now(),
       totalMarks: Number(activeTestMeta.totalMarks || 0),
       cheatLogs: boundedCheatLogs,
-      timeTaken: typeof timeTaken === "string" ? timeTaken.slice(0, 20) : "00:00",
+      timeTaken: resolvedTimeTaken,
       serverElapsedSeconds,
       timeSpentPerQuestion: boundedQTime,
       isTimeExceeded: isTimeExceeded,
@@ -459,6 +469,9 @@ export async function POST(req) {
             skipped: skipped,
             time: new Date().toLocaleString("en-IN"),
             timestamp: Date.now(),
+            timeTaken: resolvedTimeTaken,
+            serverElapsedSeconds,
+            timeSpentPerQuestion: boundedQTime,
             studentRoll: student.roll || "",
             studentName: student.name || "",
             studentKey: safeUserKey,
@@ -547,6 +560,9 @@ export async function POST(req) {
           skipped: skipped,
           time: new Date().toLocaleString("en-IN"),
           timestamp: Date.now(),
+          timeTaken: resolvedTimeTaken,
+          serverElapsedSeconds,
+          timeSpentPerQuestion: boundedQTime,
           studentRoll: student.roll || "",
           studentName: student.name || "",
           studentKey: safeUserKey,

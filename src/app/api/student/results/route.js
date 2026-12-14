@@ -116,13 +116,33 @@ export async function POST(req) {
       }
 
       let resolvedSub = subVal;
-      if (!Array.isArray(resolvedSub.details) || resolvedSub.details.length === 0) {
+      const needsMasterMerge =
+        !Array.isArray(resolvedSub.details) ||
+        resolvedSub.details.length === 0 ||
+        !resolvedSub.timeTaken ||
+        !resolvedSub.timeSpentPerQuestion;
+
+      if (needsMasterMerge) {
         const masterSnap = await adminDb
           .ref(`test_submissions/${targetTestId}/submissions/${callerUid}`)
           .once("value")
           .catch(() => null);
         if (masterSnap?.exists()) {
           resolvedSub = { ...resolvedSub, ...masterSnap.val() };
+        } else if (subVal.legacyTestKey) {
+          const legacySnap = await adminDb
+            .ref(`tests/${subVal.legacyTestKey}/submissions`)
+            .once("value")
+            .catch(() => null);
+          if (legacySnap?.exists()) {
+            const list = Object.values(legacySnap.val() || {}).filter(Boolean);
+            const match = list.find(
+              (s) => s && (s.uid === callerUid || (subVal.timestamp && s.timestamp === subVal.timestamp)),
+            );
+            if (match) {
+              resolvedSub = { ...resolvedSub, ...match };
+            }
+          }
         }
       }
 

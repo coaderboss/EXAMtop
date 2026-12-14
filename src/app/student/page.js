@@ -489,22 +489,51 @@ function StudentPortalContent() {
 
       const mappedQTime = {};
       const sourceQTime = options?.qTime || qTimeRef.current || {};
+      let qTimeSum = 0;
       Object.keys(sourceQTime).forEach((shuffledIdx) => {
+        const secs = Math.max(0, Math.floor(Number(sourceQTime[shuffledIdx]) || 0));
+        qTimeSum += secs;
         const origQIdx =
           sourceQuestions[shuffledIdx]?.originalQIdx !== undefined
             ? sourceQuestions[shuffledIdx].originalQIdx
             : shuffledIdx;
-        mappedQTime[origQIdx] = sourceQTime[shuffledIdx];
+        mappedQTime[origQIdx] = (mappedQTime[origQIdx] || 0) + secs;
       });
 
+      // Fallback include current active question delta if caller did not flush first
+      if (activeQEnteredAtRef.current > 0) {
+        const activeIdx = activeQIdxRef.current;
+        const origActiveIdx =
+          sourceQuestions[activeIdx]?.originalQIdx !== undefined
+            ? sourceQuestions[activeIdx].originalQIdx
+            : activeIdx;
+        if (!mappedQTime[origActiveIdx]) {
+          const liveDelta = Math.max(
+            0,
+            Math.floor((Date.now() - activeQEnteredAtRef.current) / 1000),
+          );
+          if (liveDelta > 0) {
+            mappedQTime[origActiveIdx] = liveDelta;
+            qTimeSum += liveDelta;
+          }
+        }
+      }
+
+      const trueNowMs = getTrueNow();
       const totalSecondsGiven = activeTest?.duration
         ? activeTest.duration * 60
         : 0;
       const exactRemaining = endTimeRef.current
-        ? Math.max(0, Math.floor((endTimeRef.current - getTrueNow()) / 1000))
+        ? Math.max(0, Math.floor((endTimeRef.current - trueNowMs) / 1000))
         : 0;
-      const secondsSpent =
-        totalSecondsGiven > 0 ? totalSecondsGiven - exactRemaining : 0;
+      const elapsedByEnd =
+        totalSecondsGiven > 0
+          ? Math.max(0, totalSecondsGiven - exactRemaining)
+          : 0;
+      const elapsedByStart = serverStartTimeRef.current
+        ? Math.max(0, Math.floor((trueNowMs - serverStartTimeRef.current) / 1000))
+        : 0;
+      const secondsSpent = Math.max(elapsedByStart, elapsedByEnd, qTimeSum);
 
       return {
         testId: activeTest?.id,
