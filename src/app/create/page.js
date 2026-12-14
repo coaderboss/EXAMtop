@@ -54,8 +54,10 @@ import {
   broadcastCacheInvalidation,
   readRouteUiState,
   writeRouteUiState,
+  triggerSilentRefresh,
   useSilentRefreshHandler,
 } from "../../lib/silentCache";
+import { authFetchJson } from "../../lib/authFetch";
 import StudioHeader from "../../components/create/StudioHeader";
 import QuestionSidebar from "../../components/create/QuestionSidebar";
 import QuestionEditor from "../../components/create/QuestionEditor";
@@ -636,15 +638,31 @@ export default function CreateTest() {
     beginSync("create_quota");
     if (!silent) setIsFetchingQuota(true);
     try {
-      const snap = await Promise.race([
-        get(ref(database, `users/${uid}`)),
-        new Promise((_, reject) =>
-          setTimeout(() => reject(new Error("Quota check timeout")), 8000),
-        ),
-      ]);
-      if (snap.exists()) {
-        const data = snap.val();
-        const tokenState = resolveExaminerTokenState(data);
+      let tokenState = null;
+      try {
+        const snap = await Promise.race([
+          get(ref(database, `users/${uid}`)),
+          new Promise((_, reject) =>
+            setTimeout(() => reject(new Error("Quota check timeout")), 4500),
+          ),
+        ]);
+        if (snap.exists()) {
+          tokenState = resolveExaminerTokenState(snap.val());
+        }
+      } catch {
+        // Fallback below to server-authoritative /api/billing/summary
+      }
+
+      if (!tokenState) {
+        const billingRes = await authFetchJson("/api/billing/summary", {
+          reconcilePending: false,
+        }).catch(() => null);
+        if (billingRes?.res?.ok && billingRes?.data?.tokenState) {
+          tokenState = billingRes.data.tokenState;
+        }
+      }
+
+      if (tokenState) {
         const quotaVal = tokenState.totalTokens;
         const unlimitedVal = tokenState.isUnlimited;
         setUserQuota(quotaVal);
@@ -1508,12 +1526,23 @@ export default function CreateTest() {
       });
 
       if (!isOffline && currentUser?.uid) {
-        invalidateSwrKeys(currentUser.uid, ["examiner_tests", "create_quota"]);
+        invalidateSwrKeys(currentUser.uid, [
+          "examiner_tests",
+          "create_quota",
+          "dashboard_profile",
+          "pricing_billing_summary",
+        ]);
         broadcastCacheInvalidation(
           currentUser.uid,
-          ["examiner_tests", "create_quota"],
+          [
+            "examiner_tests",
+            "create_quota",
+            "dashboard_profile",
+            "pricing_billing_summary",
+          ],
           "test_published",
         );
+        void triggerSilentRefresh("force");
       }
       if (!isOffline && !isUnlimited) {
         if (typeof publishedPayload?.remainingTokens === "number") {

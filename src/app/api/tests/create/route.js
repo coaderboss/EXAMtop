@@ -224,35 +224,7 @@ export async function POST(req) {
       testMetadata.code = generateCleanCode();
     }
 
-    // 2. ATOMIC QUOTA TRANSACTION (Handles Firebase RTDB speculative Pass #1 `null` safely)
-    const userRef = adminDb.ref(`users/${uid}`);
-    let testTokenType = "free";
-    let isUnlimited = false;
-    let remainingState = resolveExaminerTokenState(userRecord);
-
-    const txResult = await userRef.transaction((userData) => {
-      // RTDB SDK calls transaction callback with `null` on Pass #1 before syncing server state.
-      // Returning a speculative candidate from `userRecord` forces server hash check -> Pass #2 gets real `userData`.
-      const sourceUser =
-        userData && typeof userData === "object" ? userData : userRecord;
-      const deducted = deductTestQuotaToken(sourceUser);
-      if (!deducted.ok) {
-        return; // Abort transaction when authoritative server state truly has 0 tokens
-      }
-      testTokenType = deducted.tokenType;
-      isUnlimited = deducted.tokenType === "unlimited";
-      remainingState = resolveExaminerTokenState(deducted.updatedUser);
-      return deducted.updatedUser;
-    });
-
-    if (!txResult.committed) {
-      return NextResponse.json(
-        { error: "Limit Exceeded. Zero tokens available." },
-        { status: 402 },
-      );
-    }
-
-    // Attach normalized optional cutoff, true token type & ownership to metadata
+    // Validate & normalize schedule, cutoff, and metadata BEFORE deducting a token
     const pMode =
       testMetadata.passingMode === "marks" ||
       testMetadata.passingMode === "percent"
@@ -263,11 +235,9 @@ export async function POST(req) {
       pMode === "none"
         ? null
         : Number(Number(testMetadata.passingValue).toFixed(2));
-    testMetadata.tokenType = testTokenType;
     testMetadata.creatorUid = uid;
     testMetadata.isLocal = false;
 
-    // Normalize all schedule timestamps to unambiguous UTC ISO-8601 and sync closeDate/expiryDate
     const winNorm = validateScheduleWindow({
       openDate: testMetadata.openDate || "",
       closeDate: resolveCloseDateRaw(testMetadata),
@@ -308,6 +278,36 @@ export async function POST(req) {
     } else {
       testMetadata.sectionRules = {};
     }
+
+    // 2. ATOMIC QUOTA TRANSACTION (Handles Firebase RTDB speculative Pass #1 `null` safely)
+    const userRef = adminDb.ref(`users/${uid}`);
+    let testTokenType = "free";
+    let isUnlimited = false;
+    let remainingState = resolveExaminerTokenState(userRecord);
+
+    const txResult = await userRef.transaction((userData) => {
+      // RTDB SDK calls transaction callback with `null` on Pass #1 before syncing server state.
+      // Returning a speculative candidate from `userRecord` forces server hash check -> Pass #2 gets real `userData`.
+      const sourceUser =
+        userData && typeof userData === "object" ? userData : userRecord;
+      const deducted = deductTestQuotaToken(sourceUser);
+      if (!deducted.ok) {
+        return; // Abort transaction when authoritative server state truly has 0 tokens
+      }
+      testTokenType = deducted.tokenType;
+      isUnlimited = deducted.tokenType === "unlimited";
+      remainingState = resolveExaminerTokenState(deducted.updatedUser);
+      return deducted.updatedUser;
+    });
+
+    if (!txResult.committed) {
+      return NextResponse.json(
+        { error: "Limit Exceeded. Zero tokens available." },
+        { status: 402 },
+      );
+    }
+
+    testMetadata.tokenType = testTokenType;
 
     // Recursively strip undefined fields so Firebase RTDB update() never throws
     const stripUndefinedDeep = (val) => {

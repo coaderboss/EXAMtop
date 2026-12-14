@@ -10,8 +10,9 @@ export const dynamic = "force-dynamic";
 
 export async function POST(req) {
   try {
+    const body = await req.json().catch(() => null);
     const { testId, studentKey, subKey, newSubPayload, isLegacy, legacyKey } =
-      await req.json();
+      body || {};
 
     if (!testId || !newSubPayload) {
       return NextResponse.json(

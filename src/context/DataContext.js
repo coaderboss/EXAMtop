@@ -19,6 +19,7 @@ import {
 } from "firebase/database";
 import { useAuth } from "./AuthContext";
 import { authFetchJson } from "../lib/authFetch";
+import { normalizeSubmissionsList } from "../lib/studioBundleEngine";
 import {
   beginSync,
   endSync,
@@ -90,7 +91,7 @@ const markLegacyEmptyState = (uid, isEmpty) => {
 function normalizeLegacyTests(list) {
   return list.map((t) => {
     if (t.submissions && !Array.isArray(t.submissions)) {
-      return { ...t, submissions: Object.values(t.submissions).filter(Boolean) };
+      return { ...t, submissions: normalizeSubmissionsList(t.submissions) };
     }
     if (!t.submissions) {
       return { ...t, submissions: [] };

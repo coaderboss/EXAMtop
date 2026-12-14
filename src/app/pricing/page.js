@@ -9,7 +9,13 @@ import {
   resolveExaminerTokenState,
   formatBillingLogEntry,
 } from "../../lib/billingEngine";
-import { getSwrCache, setSwrCache } from "../../lib/silentCache";
+import {
+  getSwrCache,
+  setSwrCache,
+  invalidateSwrKeys,
+  broadcastCacheInvalidation,
+  triggerSilentRefresh,
+} from "../../lib/silentCache";
 import PricingCommandHero from "../../components/pricing/PricingCommandHero";
 import PricingPlansGrid from "../../components/pricing/PricingPlansGrid";
 import PricingBillingLogs from "../../components/pricing/PricingBillingLogs";
@@ -76,6 +82,19 @@ function PricingStudioContent() {
 
   const userUid = currentUser?.uid || null;
 
+  const syncGlobalTokenState = useCallback((uid) => {
+    if (!uid) return;
+    const keys = [
+      "dashboard_profile",
+      "create_quota",
+      "pricing_billing_summary",
+      "examiner_tests",
+    ];
+    invalidateSwrKeys(uid, keys);
+    broadcastCacheInvalidation(uid, keys, "payment_settled");
+    void triggerSilentRefresh("force");
+  }, []);
+
   const fetchBillingSummary = useCallback(
     async ({ reconcilePending = true, showRecoveryBanner = false } = {}) => {
       if (!userUid) return;
@@ -112,6 +131,7 @@ function PricingStudioContent() {
         });
 
         if (data.recoveredCount > 0) {
+          syncGlobalTokenState(userUid);
           setRecoveredNotice(
             `Recovered ${data.recoveredCount} pending Razorpay payment${
               data.recoveredCount > 1 ? "s" : ""
@@ -130,7 +150,7 @@ function PricingStudioContent() {
         }
       }
     },
-    [userUid],
+    [userUid, syncGlobalTokenState],
   );
 
   // Hydrate cached balance + fetch live authoritative server ledger
@@ -164,10 +184,18 @@ function PricingStudioContent() {
       return Promise.resolve(true);
     }
     return new Promise((resolve) => {
+      let settled = false;
+      const done = (ok) => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(timer);
+        resolve(ok);
+      };
+      const timer = setTimeout(() => done(false), 12000);
       const script = document.createElement("script");
       script.src = src;
-      script.onload = () => resolve(true);
-      script.onerror = () => resolve(false);
+      script.onload = () => done(true);
+      script.onerror = () => done(false);
       document.body.appendChild(script);
     });
   };
@@ -226,18 +254,30 @@ function PricingStudioContent() {
         order_id: orderData.id,
         handler: async function (response) {
           try {
-            const { res: verifyRes, data: verifyData } = await authFetchJson(
+            const verifyPayload = {
+              razorpay_order_id: response.razorpay_order_id,
+              razorpay_payment_id: response.razorpay_payment_id,
+              razorpay_signature: response.razorpay_signature,
+              userId: currentUser.uid,
+              planId: plan.id,
+            };
+
+            let { res: verifyRes, data: verifyData } = await authFetchJson(
               "/api/verify",
-              {
-                razorpay_order_id: response.razorpay_order_id,
-                razorpay_payment_id: response.razorpay_payment_id,
-                razorpay_signature: response.razorpay_signature,
-                userId: currentUser.uid,
-                planId: plan.id,
-              },
+              verifyPayload,
             );
+            if (!verifyRes.ok && verifyRes.status >= 500) {
+              await new Promise((r) => setTimeout(r, 900));
+              const retryRes = await authFetchJson("/api/verify", verifyPayload);
+              verifyRes = retryRes.res;
+              verifyData = retryRes.data;
+            }
 
             if (!verifyRes.ok || !verifyData?.success) {
+              await fetchBillingSummary({
+                reconcilePending: true,
+                showRecoveryBanner: false,
+              }).catch(() => {});
               throw new Error(
                 verifyData?.error ||
                   "Payment signature verification failed. Use Sync Payment if debited.",
@@ -269,6 +309,7 @@ function PricingStudioContent() {
               });
             }
 
+            syncGlobalTokenState(currentUser.uid);
             setIsProcessingPayment(false);
             openAlert({
               title: "Payment Verified & Credited!",

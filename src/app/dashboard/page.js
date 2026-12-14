@@ -38,10 +38,15 @@ export default function ExaminerDashboard() {
   const { fetchMyTests, tests, loadingData } = useData();
   const router = useRouter();
 
-  const [tokens, setTokens] = useState({
-    free: 0,
-    premium: 0,
-    unlimited: false,
+  const [tokens, setTokens] = useState(() => {
+    const st = resolveExaminerTokenState(currentUser);
+    return {
+      free: st.freeTokens,
+      premium: st.premiumTokens,
+      unlimited: st.isUnlimited,
+      daysRemaining: st.daysRemaining,
+      unlimitedExpired: st.unlimitedExpired,
+    };
   });
   const [followersCount, setFollowersCount] = useState(0);
   const [examinerCode, setExaminerCode] = useState("");
@@ -114,6 +119,41 @@ export default function ExaminerDashboard() {
         setFollowersCount(profileObj.followersCount);
         setExaminerCode(profileObj.examinerCode);
         setSwrCache(uid, "dashboard_profile", profileObj);
+      } else {
+        // Server Admin SDK fallback when Client RTDB WebSocket stalls/times out
+        const billingRes = await authFetchJson("/api/billing/summary", {
+          reconcilePending: false,
+        }).catch(() => null);
+        if (billingRes?.res?.ok && billingRes?.data?.tokenState) {
+          const ts = billingRes.data.tokenState;
+          const pm = billingRes.data.profileMeta || {};
+          const serverFollowerCount =
+            followerRes?.res?.ok &&
+            typeof followerRes?.data?.followerCount === "number"
+              ? followerRes.data.followerCount
+              : null;
+          const fallbackProfile = {
+            tokens: {
+              free: ts.freeTokens,
+              premium: ts.premiumTokens,
+              unlimited: ts.isUnlimited,
+              daysRemaining: ts.daysRemaining,
+              unlimitedExpired: ts.unlimitedExpired,
+            },
+            ...(serverFollowerCount !== null
+              ? { followersCount: serverFollowerCount }
+              : {}),
+            ...(pm.examinerId ? { examinerCode: pm.examinerId } : {}),
+          };
+          setTokens(fallbackProfile.tokens);
+          if (serverFollowerCount !== null) {
+            setFollowersCount(serverFollowerCount);
+          }
+          if (pm.examinerId) {
+            setExaminerCode(pm.examinerId);
+          }
+          setSwrCache(uid, "dashboard_profile", fallbackProfile);
+        }
       }
     } catch {
       // Preserve existing cached profile on offline glitches

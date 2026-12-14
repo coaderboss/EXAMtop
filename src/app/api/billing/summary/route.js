@@ -33,7 +33,7 @@ async function reconcilePendingOrders(callerUid) {
       .ref("payment_orders")
       .orderByChild("uid")
       .equalTo(callerUid)
-      .limitToLast(6)
+      .limitToLast(25)
       .once("value");
 
     if (!ordSnap.exists()) return 0;
@@ -45,6 +45,11 @@ async function reconcilePendingOrders(callerUid) {
         const createdMs = Date.parse(ord.createdAt || "") || 0;
         return nowMs - createdMs <= RECOVERY_WINDOW_MS;
       })
+      .sort(
+        (a, b) =>
+          (Date.parse(b.createdAt || "") || 0) -
+          (Date.parse(a.createdAt || "") || 0),
+      )
       .slice(0, 3);
 
     for (const ord of candidates) {

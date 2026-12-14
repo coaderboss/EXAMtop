@@ -179,25 +179,25 @@ export async function settleVerifiedPayment({
 
   try {
     const userRef = adminDb.ref(`users/${userId}`);
-    const userTx = await userRef.transaction((currentUser) => {
-      if (!currentUser || typeof currentUser !== "object") {
-        // Guard: do NOT fabricate phantom free_tokens inside payment settlement
-        const credited = creditPurchasedPlanToUser(
-          { uid: userId, free_tokens: 0, premium_tokens: 0, available_quota: 0 },
-          {
-            planId: plan.id,
-            paymentId,
-            orderId,
-            source,
-            nowMs,
-          },
-        );
-        settledReceipt = credited.receiptRecord;
-        settledTokenState = credited.tokenState;
-        return credited.updatedUser;
-      }
+    // Pre-read authoritative record so RTDB Transaction Pass #1 `null` never drops existing buckets/profile fields
+    const preUserSnap = await userRef.once("value").catch(() => null);
+    const preUserRecord =
+      preUserSnap?.exists() && typeof preUserSnap.val() === "object"
+        ? preUserSnap.val()
+        : null;
 
-      const credited = creditPurchasedPlanToUser(currentUser, {
+    const userTx = await userRef.transaction((currentUser) => {
+      const sourceUser =
+        currentUser && typeof currentUser === "object"
+          ? currentUser
+          : preUserRecord || {
+              uid: userId,
+              free_tokens: 0,
+              premium_tokens: 0,
+              available_quota: 0,
+            };
+
+      const credited = creditPurchasedPlanToUser(sourceUser, {
         planId: plan.id,
         paymentId,
         orderId,

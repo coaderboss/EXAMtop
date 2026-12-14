@@ -1339,7 +1339,9 @@ export function regradeSubmissionsBatch({
   const safeQuestions = Array.isArray(questions) ? questions : [];
   const safeSubmissions = Array.isArray(submissions)
     ? submissions.filter(Boolean)
-    : Object.values(submissions || {}).filter(Boolean);
+    : Object.entries(submissions || {})
+        .map(([k, v]) => (v ? { ...v, fbKey: v.fbKey || k } : null))
+        .filter(Boolean);
 
   const neg = Math.abs(Number(testMeta?.negMarking || 0)) || 0;
   const normalizedSecRules = normalizeSectionRulesMap(testMeta?.sectionRules || {});

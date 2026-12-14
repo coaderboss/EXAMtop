@@ -5,13 +5,15 @@ import {
   isValidFirebaseKey,
 } from "../../../../../lib/authGuard";
 import { invalidateServerExamCache } from "../../../../../lib/serverExamCache";
+import { buildByteBoundedUpdateChunks } from "../../../../../lib/studioBundleEngine";
 
 export const dynamic = "force-dynamic";
 
 export async function POST(req) {
   try {
+    const body = await req.json().catch(() => null);
     const { testId, recalculatedSubmissionsArray, isLegacy, legacyKey } =
-      await req.json();
+      body || {};
 
     if (
       !testId ||
@@ -48,13 +50,12 @@ export async function POST(req) {
     const updates = {};
     const activeLegacyKey = legacyKey || testId;
 
-    let targetIsLegacy = isLegacy;
-    if (targetIsLegacy === undefined || targetIsLegacy === null) {
-      const metaSnap = await adminDb
-        .ref(`tests_metadata/${testId}`)
-        .once("value");
-      targetIsLegacy = !metaSnap.exists();
-    }
+    const metaSnap = await adminDb
+      .ref(`tests_metadata/${testId}`)
+      .once("value");
+    const targetIsLegacy = metaSnap.exists()
+      ? false
+      : Boolean(isLegacy ?? true);
 
     recalculatedSubmissionsArray.forEach((rawSub, idx) => {
       if (!rawSub) return;
@@ -101,6 +102,10 @@ export async function POST(req) {
         updates[`user_submissions/${studentKey}/${testId}/skipped`] = Number(
           sub.skipped ?? 0,
         );
+        if (sub.evaluated !== undefined) {
+          updates[`user_submissions/${studentKey}/${testId}/evaluated`] =
+            Boolean(sub.evaluated);
+        }
         if (sub.details) {
           updates[`user_submissions/${studentKey}/${testId}/details`] =
             sub.details;
@@ -117,6 +122,10 @@ export async function POST(req) {
           );
           updates[`user_submissions/${studentKey}/${legacyKey}/skipped`] =
             Number(sub.skipped ?? 0);
+          if (sub.evaluated !== undefined) {
+            updates[`user_submissions/${studentKey}/${legacyKey}/evaluated`] =
+              Boolean(sub.evaluated);
+          }
           if (sub.details) {
             updates[`user_submissions/${studentKey}/${legacyKey}/details`] =
               sub.details;
@@ -125,15 +134,13 @@ export async function POST(req) {
       }
     });
 
-    // 🛡️ SCALE-05 FIX: Chunk Firebase Multi-Path Updates to prevent >1000 keys limit crash
-    const updateEntries = Object.entries(updates);
-    const FIREBASE_LIMIT = 500;
-
-    for (let i = 0; i < updateEntries.length; i += FIREBASE_LIMIT) {
-      const chunk = Object.fromEntries(
-        updateEntries.slice(i, i + FIREBASE_LIMIT),
-      );
-      await adminDb.ref().update(chunk);
+    // 🛡️ SCALE-05 FIX: Chunk Firebase Multi-Path Updates by BOTH path count (450) & byte budget (~2.5MB)
+    const chunks = buildByteBoundedUpdateChunks(updates, {
+      maxPaths: 450,
+      maxBytes: 2_500_000,
+    });
+    for (let i = 0; i < chunks.length; i += 1) {
+      await adminDb.ref().update(chunks[i]);
     }
     invalidateServerExamCache(`leaderboard_bundle:${testId}`);
     invalidateServerExamCache(`eval_paper:${testId}`);

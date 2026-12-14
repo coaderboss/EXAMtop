@@ -10,8 +10,9 @@ export const dynamic = "force-dynamic";
 
 export async function POST(req) {
   try {
+    const body = await req.json().catch(() => null);
     const { testId, studentKey, subKey, isPublished, isLegacy, legacyKey } =
-      await req.json();
+      body || {};
 
     if (!testId || (!subKey && !studentKey)) {
       return NextResponse.json(
@@ -47,11 +48,18 @@ export async function POST(req) {
       );
     }
 
+    const metaSnap = await adminDb
+      .ref(`tests_metadata/${cleanTestId}`)
+      .once("value");
+    const targetIsLegacy = metaSnap.exists()
+      ? false
+      : Boolean(isLegacy ?? true);
+
     const newPublishStatus = Boolean(isPublished);
     const updates = {};
 
     // 1. Update in Examiner's Submission Ledger
-    if (isLegacy) {
+    if (targetIsLegacy) {
       const activeLegacyKey = cleanLegacyKey || cleanTestId;
       updates[
         `tests/${activeLegacyKey}/submissions/${targetSubKey}/isPublished`
@@ -71,7 +79,7 @@ export async function POST(req) {
     for (const key of uniqueStudentKeys) {
       updates[`user_submissions/${key}/${cleanTestId}/isPublished`] =
         newPublishStatus;
-      if (isLegacy && cleanLegacyKey) {
+      if (targetIsLegacy && cleanLegacyKey) {
         updates[`user_submissions/${key}/${cleanLegacyKey}/isPublished`] =
           newPublishStatus;
       }

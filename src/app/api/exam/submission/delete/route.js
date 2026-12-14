@@ -4,16 +4,22 @@ import {
   verifyTestOwnerOrAdmin,
   isValidFirebaseKey,
 } from "../../../../../lib/authGuard";
-import { invalidateServerExamCache } from "../../../../../lib/serverExamCache";
+import {
+  hasLegacyTestsNode,
+  invalidateServerExamCache,
+} from "../../../../../lib/serverExamCache";
+import { buildByteBoundedUpdateChunks } from "../../../../../lib/studioBundleEngine";
 
 export const dynamic = "force-dynamic";
 
 export async function POST(req) {
   try {
-    const { testId, studentUid, subKey, isLegacy, legacyKey } =
-      await req.json();
+    const body = await req.json().catch(() => null);
+    const { testId, studentUid, studentKey, subKey, isLegacy, legacyKey } =
+      body || {};
+    const resolvedStudentUid = studentUid || studentKey || null;
 
-    if (!testId || (!subKey && !studentUid)) {
+    if (!testId || (!subKey && !resolvedStudentUid)) {
       return NextResponse.json(
         { success: false, message: "Missing parameters" },
         { status: 400 },
@@ -22,7 +28,7 @@ export async function POST(req) {
 
     const cleanTestId = String(testId).trim();
     const cleanLegacyKey = legacyKey ? String(legacyKey).trim() : "";
-    const targetSubKey = String(subKey || studentUid).trim();
+    const targetSubKey = String(subKey || resolvedStudentUid).trim();
     if (
       !isValidFirebaseKey(cleanTestId) ||
       (cleanLegacyKey && !isValidFirebaseKey(cleanLegacyKey)) ||
@@ -47,80 +53,134 @@ export async function POST(req) {
       );
     }
 
-    // 1. DELETE FROM EXAMINER STORE
-    if (isLegacy) {
-      const activeLegacyKey = cleanLegacyKey || cleanTestId;
-      await adminDb
-        .ref(`tests/${activeLegacyKey}/submissions/${targetSubKey}`)
-        .remove();
-    } else {
-      const subSnap = await adminDb
+    const activeLegacyKey = cleanLegacyKey || cleanTestId;
+    const [metaSnap, splitSubSnap, legacyPresent] = await Promise.all([
+      adminDb.ref(`tests_metadata/${cleanTestId}`).once("value"),
+      adminDb
         .ref(`test_submissions/${cleanTestId}/submissions/${targetSubKey}`)
-        .once("value");
-      const deletedRoll = subSnap.exists() ? subSnap.val()?.roll : null;
-      const deletedRollKey = deletedRoll
-        ? encodeURIComponent(String(deletedRoll).trim().toLowerCase()).replace(/\./g, "_")
+        .once("value"),
+      hasLegacyTestsNode(adminDb),
+    ]);
+
+    const legacySubSnap =
+      legacyPresent && (isLegacy || !metaSnap.exists() || !splitSubSnap.exists())
+        ? await adminDb
+            .ref(`tests/${activeLegacyKey}/submissions/${targetSubKey}`)
+            .once("value")
         : null;
 
-      await adminDb
-        .ref(`test_submissions/${cleanTestId}/submissions/${targetSubKey}`)
-        .remove();
-      await adminDb
-        .ref(`test_submissions/${cleanTestId}/score_index/${targetSubKey}`)
-        .remove()
-        .catch(() => {});
+    const splitSubVal = splitSubSnap.exists() ? splitSubSnap.val() : null;
+    const legacySubVal = legacySubSnap?.exists() ? legacySubSnap.val() : null;
+    const subRecord = splitSubVal || legacySubVal || {};
 
-      if (deletedRollKey && deletedRollKey !== "noroll" && isValidFirebaseKey(deletedRollKey)) {
-        await adminDb
-          .ref(`test_submissions/${cleanTestId}/roll_index/${deletedRollKey}`)
-          .remove()
-          .catch(() => {});
+    const deletedRoll = subRecord?.roll || null;
+    const deletedRollKey = deletedRoll
+      ? encodeURIComponent(String(deletedRoll).trim().toLowerCase()).replace(
+          /\./g,
+          "_",
+        )
+      : null;
+
+    const updates = {};
+
+    // 1. Delete from Split Arch examiner store if present
+    if (metaSnap.exists() || splitSubSnap.exists()) {
+      updates[`test_submissions/${cleanTestId}/submissions/${targetSubKey}`] =
+        null;
+      updates[`test_submissions/${cleanTestId}/score_index/${targetSubKey}`] =
+        null;
+      if (
+        deletedRollKey &&
+        deletedRollKey !== "noroll" &&
+        isValidFirebaseKey(deletedRollKey)
+      ) {
+        updates[`test_submissions/${cleanTestId}/roll_index/${deletedRollKey}`] =
+          null;
       }
-      const sessionKey = String(studentUid || targetSubKey).trim();
+      const sessionKey = String(
+        resolvedStudentUid || subRecord?.uid || targetSubKey,
+      ).trim();
       if (isValidFirebaseKey(sessionKey)) {
-        await adminDb
-          .ref(`exam_sessions/${cleanTestId}/${sessionKey}`)
-          .remove()
-          .catch(() => {});
+        updates[`exam_sessions/${cleanTestId}/${sessionKey}`] = null;
       }
-
-      // Submit count safely reduce karo
-      const countRef = adminDb.ref(`tests_metadata/${cleanTestId}/submissionCount`);
-      await countRef.transaction((count) => Math.max((count || 0) - 1, 0));
-      invalidateServerExamCache(`leaderboard_bundle:${cleanTestId}`);
     }
-    invalidateServerExamCache(`eval_paper:${cleanTestId}`);
 
-    // 2. GHOST BOUNCER CURE: Wipe the student's personal receipt!
-    const safeRollKey = studentUid && studentUid !== "anonymous"
-      ? String(studentUid).trim()
-      : (subKey ? String(subKey).trim().toLowerCase().replace(/\./g, "_") : null);
+    // 2. Delete from Legacy Arch examiner store if present
+    if (legacySubSnap?.exists() || (!metaSnap.exists() && isLegacy)) {
+      updates[`tests/${activeLegacyKey}/submissions/${targetSubKey}`] = null;
+    }
+
+    // 3. Wipe the student's personal receipt across candidate keys
+    const effectiveStudentUid =
+      resolvedStudentUid || subRecord?.uid || subRecord?.studentKey || null;
+    const safeRollKey =
+      effectiveStudentUid && effectiveStudentUid !== "anonymous"
+        ? String(effectiveStudentUid).trim()
+        : subKey
+          ? String(subKey).trim().toLowerCase().replace(/\./g, "_")
+          : null;
 
     const targetStudentKeys = Array.from(
       new Set(
-        [studentUid, subKey, safeRollKey]
+        [
+          effectiveStudentUid,
+          subRecord?.uid,
+          subRecord?.studentKey,
+          subKey,
+          safeRollKey,
+        ]
           .filter(Boolean)
           .map((k) => String(k).trim())
           .filter(isValidFirebaseKey),
       ),
     );
+
     for (const key of targetStudentKeys) {
-      await adminDb.ref(`user_submissions/${key}/${cleanTestId}`).remove();
+      updates[`user_submissions/${key}/${cleanTestId}`] = null;
       const encodedKey = encodeURIComponent(key);
       if (encodedKey !== key && isValidFirebaseKey(encodedKey)) {
-        await adminDb.ref(`user_submissions/${encodedKey}/${cleanTestId}`).remove();
+        updates[`user_submissions/${encodedKey}/${cleanTestId}`] = null;
       }
 
-      if (isLegacy && cleanLegacyKey) {
-        await adminDb.ref(`user_submissions/${key}/${cleanLegacyKey}`).remove();
+      if (cleanLegacyKey && cleanLegacyKey !== cleanTestId) {
+        updates[`user_submissions/${key}/${cleanLegacyKey}`] = null;
         if (encodedKey !== key && isValidFirebaseKey(encodedKey)) {
-          await adminDb.ref(`user_submissions/${encodedKey}/${cleanLegacyKey}`).remove();
+          updates[`user_submissions/${encodedKey}/${cleanLegacyKey}`] = null;
         }
       }
     }
 
+    const chunks = buildByteBoundedUpdateChunks(updates, {
+      maxPaths: 450,
+      maxBytes: 2_500_000,
+    });
+    for (let i = 0; i < chunks.length; i += 1) {
+      await adminDb.ref().update(chunks[i]);
+    }
+
+    // 4. Null-safe Pass #1 transaction for submissionCount ONLY when a split submission actually existed
+    if (splitSubSnap.exists() && metaSnap.exists()) {
+      const countRef = adminDb.ref(
+        `tests_metadata/${cleanTestId}/submissionCount`,
+      );
+      const preCountSnap = await countRef.once("value").catch(() => null);
+      const preCount =
+        preCountSnap?.exists() && typeof preCountSnap.val() === "number"
+          ? preCountSnap.val()
+          : 0;
+      await countRef.transaction((count) => {
+        const current = typeof count === "number" ? count : preCount;
+        return Math.max(current - 1, 0);
+      });
+    }
+
+    invalidateServerExamCache(`leaderboard_bundle:${cleanTestId}`);
+    invalidateServerExamCache(`eval_paper:${cleanTestId}`);
+
     return NextResponse.json({
       success: true,
+      deletedFromSplit: Boolean(splitSubSnap.exists()),
+      deletedFromLegacy: Boolean(legacySubSnap?.exists()),
       message: "Deleted permanently via God Mode",
     });
   } catch (error) {

@@ -14,7 +14,7 @@ export default function ContactUs() {
               Contact Us
             </h1>
             <p className="text-slate-500 font-semibold mt-1">
-              We're here to help you.
+              We&apos;re here to help you.
             </p>
           </div>
         </div>

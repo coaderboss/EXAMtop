@@ -3,6 +3,7 @@ import { NextResponse } from "next/server";
 import { adminDb } from "@/lib/firebaseAdmin";
 import { verifyCaller, isValidFirebaseKey } from "@/lib/authGuard";
 import { hasLegacyTestsNode } from "@/lib/serverExamCache";
+import { normalizeSubmissionsList } from "@/lib/studioBundleEngine";
 
 export const dynamic = "force-dynamic";
 
@@ -11,7 +12,7 @@ function normalizeLegacySubs(list) {
     if (t.submissions && !Array.isArray(t.submissions)) {
       return {
         ...t,
-        submissions: Object.values(t.submissions).filter(Boolean),
+        submissions: normalizeSubmissionsList(t.submissions),
       };
     }
     if (!t.submissions) {

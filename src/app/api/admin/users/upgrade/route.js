@@ -8,7 +8,10 @@ import {
 } from "@/lib/authGuard";
 import { invalidateServerExamCache } from "@/lib/serverExamCache";
 import { resolveTokenBuckets } from "@/lib/adminEngine";
-import { resolveExaminerTokenState } from "@/lib/billingEngine";
+import {
+  resolveExaminerTokenState,
+  isUnlimitedPlanActive,
+} from "@/lib/billingEngine";
 
 function generateTxnId() {
   return (
@@ -157,13 +160,16 @@ export async function POST(req) {
         adminUid: authCheck.callerUid,
       });
 
+      const existingUnlimited = isUnlimitedPlanActive(current);
+
       return {
         ...current,
         free_tokens: nextFree,
         premium_tokens: nextPremium,
         available_quota: nextQuota,
-        isUnlimited: false,
-        is_unlimited: false,
+        isUnlimited: existingUnlimited.active,
+        is_unlimited: existingUnlimited.active,
+        ...(existingUnlimited.expired ? { unlimited_expiry_date: null } : {}),
         last_upgrade_date: nowIso,
         last_upgrade_plan: plan,
         billingHistory: history,

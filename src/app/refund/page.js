@@ -20,7 +20,7 @@ export default function RefundPolicy() {
               <li>Duplicate payments due to a technical error.</li>
               <li>Failure of the system to credit tokens to your account after a successful transaction (if reported within 48 hours).</li>
             </ul>
-            <p className="mt-3">We do not offer refunds for "change of mind" or unused tokens. Once tokens are purchased, they cannot be exchanged for cash.</p>
+            <p className="mt-3">We do not offer refunds for &quot;change of mind&quot; or unused tokens. Once tokens are purchased, they cannot be exchanged for cash.</p>
           </section>
 
           <section>

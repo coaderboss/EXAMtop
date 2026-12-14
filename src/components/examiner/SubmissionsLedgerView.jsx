@@ -6,6 +6,7 @@ import {
   evaluateCutoffStatus,
   extractProctorStats,
 } from "../../lib/examEngine";
+import { getSubmissionIdentityKey } from "../../lib/studioBundleEngine";
 
 function formatDurationCompact(sec) {
   const n = Number(sec);
@@ -43,7 +44,7 @@ const SubmissionsLedgerView = memo(function SubmissionsLedgerView({
 }) {
   const [sortBy, setSortBy] = useState("score_desc");
   const [expandedKey, setExpandedKey] = useState(null);
-  const [selectedIndices, setSelectedIndices] = useState(() => new Set());
+  const [selectedKeys, setSelectedKeys] = useState(() => new Set());
   const [showCutoffBar, setShowCutoffBar] = useState(() =>
     Boolean(selectedTest?.passingMode && selectedTest.passingMode !== "none"),
   );
@@ -154,11 +155,12 @@ const SubmissionsLedgerView = memo(function SubmissionsLedgerView({
           ? Number(s.timestamp)
           : 0;
 
+      const canonicalKey = getSubmissionIdentityKey(s, String(i));
       indexed.push({
         sub: s,
         targetIdx: i,
-        uidKey: s.fbKey || s.studentKey || s.uid || String(i),
-        subKey: s.fbKey || s.studentKey || String(i),
+        uidKey: canonicalKey,
+        subKey: canonicalKey,
         studentKey: s.uid || s.studentKey || null,
         scoreNum,
         correct,
@@ -342,38 +344,42 @@ const SubmissionsLedgerView = memo(function SubmissionsLedgerView({
     );
   }
 
+  const selectionScope = selectedTest?.id || "test";
+  const getSelectionToken = (item) => `${selectionScope}:${item.subKey}`;
+
   const visibleSlice = filteredItems.slice(0, subsVisibleCount);
 
   const selectedList = [];
   for (let i = 0; i < filteredItems.length; i++) {
-    if (selectedIndices.has(filteredItems[i].targetIdx)) {
+    if (selectedKeys.has(getSelectionToken(filteredItems[i]))) {
       selectedList.push(filteredItems[i]);
     }
   }
 
   const allVisibleSelected =
     visibleSlice.length > 0 &&
-    visibleSlice.every((item) => selectedIndices.has(item.targetIdx));
+    visibleSlice.every((item) => selectedKeys.has(getSelectionToken(item)));
 
-  const toggleSelectIdx = (idx) => {
-    setSelectedIndices((prev) => {
+  const toggleSelectItem = (item) => {
+    const token = getSelectionToken(item);
+    setSelectedKeys((prev) => {
       const next = new Set(prev);
-      if (next.has(idx)) next.delete(idx);
-      else next.add(idx);
+      if (next.has(token)) next.delete(token);
+      else next.add(token);
       return next;
     });
   };
 
   const toggleSelectVisible = () => {
-    setSelectedIndices((prev) => {
+    setSelectedKeys((prev) => {
       const next = new Set(prev);
       if (allVisibleSelected) {
         for (let i = 0; i < visibleSlice.length; i++) {
-          next.delete(visibleSlice[i].targetIdx);
+          next.delete(getSelectionToken(visibleSlice[i]));
         }
       } else {
         for (let i = 0; i < visibleSlice.length; i++) {
-          next.add(visibleSlice[i].targetIdx);
+          next.add(getSelectionToken(visibleSlice[i]));
         }
       }
       return next;
@@ -384,7 +390,7 @@ const SubmissionsLedgerView = memo(function SubmissionsLedgerView({
     const targetsSource = selectedList.length > 0 ? selectedList : filteredItems;
     if (targetsSource.length === 0) return;
     await onBulkPublish(targetsSource, nextPublished, selectedList.length === 0 && filteredItems.length === ledgerModel.totalCount);
-    setSelectedIndices(new Set());
+    setSelectedKeys(new Set());
   };
 
   const filterPills = [
@@ -897,7 +903,7 @@ const SubmissionsLedgerView = memo(function SubmissionsLedgerView({
         <div className="space-y-3">
           {visibleSlice.map((item) => {
             const s = item.sub;
-            const isSelected = selectedIndices.has(item.targetIdx);
+            const isSelected = selectedKeys.has(getSelectionToken(item));
             const isExpanded = expandedKey === item.uidKey;
             const rankBadgeStyle =
               item.rank === 1
@@ -920,8 +926,17 @@ const SubmissionsLedgerView = memo(function SubmissionsLedgerView({
 
             const canDelete =
               userRole === "admin" ||
+              selectedTest?.creatorUid === currentUser?.uid ||
+              selectedTest?.uid === currentUser?.uid ||
+              Boolean(
+                selectedTest?.email &&
+                  currentUser?.email &&
+                  selectedTest.email === currentUser.email,
+              ) ||
               s.uid === currentUser?.uid ||
-              s.email === currentUser?.email;
+              Boolean(
+                s.email && currentUser?.email && s.email === currentUser.email,
+              );
 
             return (
               <div
@@ -937,7 +952,7 @@ const SubmissionsLedgerView = memo(function SubmissionsLedgerView({
                   <div className="flex items-start sm:items-center gap-3 min-w-0 flex-1">
                     <button
                       type="button"
-                      onClick={() => toggleSelectIdx(item.targetIdx)}
+                      onClick={() => toggleSelectItem(item)}
                       aria-label={`Select ${s.name || "candidate"}`}
                       className="mt-1 sm:mt-0 w-5 h-5 rounded-md flex items-center justify-center shrink-0 cursor-pointer"
                     >
@@ -1106,7 +1121,7 @@ const SubmissionsLedgerView = memo(function SubmissionsLedgerView({
                     <div className="flex items-center gap-2 shrink-0">
                       <button
                         type="button"
-                        onClick={() => onEvaluate(s, item.targetIdx)}
+                        onClick={() => onEvaluate(s, item.targetIdx, item.subKey)}
                         className="px-3.5 py-2 sm:px-4 sm:py-2.5 bg-[#185FA5] hover:bg-[#144E8A] text-white font-bold text-xs rounded-xl shadow-sm active:scale-95 transition-all flex items-center gap-1.5 cursor-pointer"
                       >
                         <i className="ti ti-microscope text-sm"></i>
@@ -1121,6 +1136,7 @@ const SubmissionsLedgerView = memo(function SubmissionsLedgerView({
                               onToggleIndividualPublish(
                                 item.targetIdx,
                                 s.isPublished,
+                                item.subKey,
                               )
                             }
                             disabled={isActionLoading}
@@ -1147,7 +1163,11 @@ const SubmissionsLedgerView = memo(function SubmissionsLedgerView({
                         <button
                           type="button"
                           onClick={() =>
-                            onDeleteSubmission(item.targetIdx, s.name)
+                            onDeleteSubmission(
+                              item.targetIdx,
+                              s.name,
+                              item.subKey,
+                            )
                           }
                           title="Delete Submission"
                           className="w-9 h-9 sm:w-10 sm:h-10 flex items-center justify-center rounded-xl bg-[#FCFDFE] text-rose-600 border border-rose-200 hover:bg-rose-50 transition-all active:scale-95 cursor-pointer"

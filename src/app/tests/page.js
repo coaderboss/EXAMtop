@@ -44,6 +44,45 @@ import {
   writeRouteUiState,
   useSilentRefreshHandler,
 } from "../../lib/silentCache";
+import {
+  normalizeQuestionsList,
+  normalizeSubmissionsList,
+  mergeStudioBundle,
+  withBoundedTimeout,
+  getSubmissionIdentityKey,
+  findSubmissionIndexByIdentity,
+  replaceSubmissionByIdentity,
+  removeSubmissionByIdentity,
+} from "../../lib/studioBundleEngine";
+
+async function fetchStudioBundleFromServer({
+  testId,
+  legacyKey,
+  includeQuestions = true,
+  includeSubmissions = true,
+}) {
+  try {
+    const { res, data } = await authFetchJson("/api/exam/studio-bundle", {
+      testId,
+      legacyKey: legacyKey || testId,
+      includeQuestions,
+      includeSubmissions,
+    });
+    if (res.ok && data?.success) {
+      return {
+        questions: Array.isArray(data.questions)
+          ? normalizeQuestionsList(data.questions)
+          : null,
+        submissions: Array.isArray(data.submissions)
+          ? normalizeSubmissionsList(data.submissions)
+          : null,
+      };
+    }
+  } catch (bundleErr) {
+    console.warn("Studio bundle API fallback warning:", bundleErr);
+  }
+  return null;
+}
 
 export default function ManageTests() {
   const { currentUser, userRole, loading: authLoading } = useAuth();
@@ -523,9 +562,15 @@ export default function ManageTests() {
     };
   }, [selectedTest?.id]);
 
-  // 1. SAFE QUESTIONS FETCHER (Lightweight & On Test Selection)
+  const selectedTestRef = useRef(selectedTest);
+  useEffect(() => {
+    selectedTestRef.current = selectedTest;
+  }, [selectedTest]);
+
+  // 1. SAFE QUESTIONS FETCHER (Bounded RTDB Read + Universal Studio Bundle Fallback)
   const selectedTestId = selectedTest?.id || null;
   const selectedTestIsLocal = Boolean(selectedTest?.isLocal);
+  const selectedTestDbKey = selectedTest?.dbKey || null;
   const selectedTestQuestionsLoaded = Boolean(
     selectedTest?.isQuestionsLoaded ||
       (selectedTest?.questions && selectedTest.questions.length > 0),
@@ -544,24 +589,41 @@ export default function ManageTests() {
       try {
         let questions = [];
         try {
-          const qSnap = await get(
-            ref(database, `test_questions/${selectedTestId}`),
+          const qSnap = await withBoundedTimeout(
+            get(ref(database, `test_questions/${selectedTestId}`)),
+            4500,
+            "test_questions",
           );
           if (qSnap.exists()) {
-            questions = qSnap.val().questions || [];
+            const rawQVal = qSnap.val();
+            questions = normalizeQuestionsList(rawQVal?.questions ?? rawQVal);
           }
         } catch {
-          console.warn("Could not read test_questions, fallback applied.");
+          console.warn(
+            "test_questions direct read skipped; switching to studio-bundle API.",
+          );
+        }
+
+        if (questions.length === 0 && !isCancelled) {
+          const bundle = await fetchStudioBundleFromServer({
+            testId: selectedTestId,
+            legacyKey: selectedTestDbKey || selectedTestId,
+            includeQuestions: true,
+            includeSubmissions: false,
+          });
+          if (bundle?.questions?.length) {
+            questions = bundle.questions;
+          }
         }
 
         if (isCancelled) return;
         setSelectedTest((prev) => {
           if (!prev || prev.id !== selectedTestId) return prev;
-          return {
-            ...prev,
-            questions: questions.length > 0 ? questions : prev.questions || [],
-            isQuestionsLoaded: true,
-          };
+          return mergeStudioBundle({
+            existingTest: prev,
+            questions,
+            markQuestionsLoaded: true,
+          });
         });
       } catch (err) {
         console.error("Critical questions fetch error:", err);
@@ -572,13 +634,19 @@ export default function ManageTests() {
     return () => {
       isCancelled = true;
     };
-  }, [selectedTestId, selectedTestIsLocal, selectedTestQuestionsLoaded]);
+  }, [
+    selectedTestId,
+    selectedTestIsLocal,
+    selectedTestDbKey,
+    selectedTestQuestionsLoaded,
+  ]);
 
-  // 2. ON-DEMAND SUBMISSIONS FETCHER (Deferred until Subs Tab / Analytics / EditKey / Evaluation)
+  // 2. ON-DEMAND SUBMISSIONS FETCHER (Bounded RTDB + Universal Split/Legacy Server Fallback)
   const selectedTestSubsLoaded = Boolean(selectedTest?.isSubsLoaded);
-  const selectedTestCreatorUid = selectedTest?.creatorUid || null;
-  const selectedTestDbKey = selectedTest?.dbKey || null;
   const selectedTestInlineSubs = selectedTest?.submissions || null;
+  const loadedSubsLength = Array.isArray(selectedTest?.submissions)
+    ? selectedTest.submissions.length
+    : 0;
   const hasEvaluateSub = Boolean(evaluateSub);
   const hasPendingEvalRestore = pendingEvalIdx !== null;
   useEffect(() => {
@@ -601,113 +669,97 @@ export default function ManageTests() {
       try {
         let fetchedSubs = [];
 
-        // 1. Fetch Submissions with "Try/Catch" Shield
+        // 1. Bounded client RTDB read (prevents infinite loading on stalled sockets)
         try {
-          const sSnap = await get(
-            ref(database, `test_submissions/${selectedTestId}`),
+          const sSnap = await withBoundedTimeout(
+            get(ref(database, `test_submissions/${selectedTestId}`)),
+            4500,
+            "test_submissions",
           );
-          if (sSnap.exists() && sSnap.val().submissions) {
-            const subData = sSnap.val().submissions;
-            fetchedSubs = Object.keys(subData)
-              .map((k) => ({ ...subData[k], fbKey: k }))
-              .filter(Boolean);
+          if (sSnap.exists() && sSnap.val()?.submissions) {
+            fetchedSubs = normalizeSubmissionsList(sSnap.val().submissions);
           }
         } catch {
           console.warn(
-            "Permission denied for test_submissions. Expected for legacy tests.",
+            "Direct test_submissions read timed out or failed; resolving via studio-bundle API.",
           );
         }
 
-        // 2. GOD-MODE DATA RECOVERY: If new architecture submissions are empty, recover trapped legacy data!
-        const isLegacyCandidate =
-          !selectedTestCreatorUid || Boolean(selectedTestDbKey);
-
+        // 2. Universal Split + Legacy Server Bundle Fallback (works for BOTH Split & Legacy exams)
         let recoveredQuestions = null;
-        if (fetchedSubs.length === 0 && isLegacyCandidate) {
-          try {
-            const { res: recRes, data: recData } = await authFetchJson(
-              "/api/exam/legacy/recover",
-              {
-                testId: selectedTestId,
-                legacyKey: selectedTestDbKey || selectedTestId,
-              },
-            );
-
-            if (recRes.ok) {
-              if (recData.success) {
-                if (
-                  Array.isArray(recData.submissions) &&
-                  recData.submissions.length > 0
-                ) {
-                  fetchedSubs = recData.submissions;
-                }
-                if (
-                  Array.isArray(recData.questions) &&
-                  recData.questions.length > 0
-                ) {
-                  recoveredQuestions = recData.questions;
-                }
-              }
+        if (fetchedSubs.length === 0 && !isCancelled) {
+          const bundle = await fetchStudioBundleFromServer({
+            testId: selectedTestId,
+            legacyKey: selectedTestDbKey || selectedTestId,
+            includeQuestions: !selectedTestQuestionsLoaded,
+            includeSubmissions: true,
+          });
+          if (bundle) {
+            if (
+              Array.isArray(bundle.submissions) &&
+              bundle.submissions.length > 0
+            ) {
+              fetchedSubs = bundle.submissions;
             }
-          } catch (recErr) {
-            console.warn("Legacy recovery fetch error:", recErr);
+            if (Array.isArray(bundle.questions) && bundle.questions.length > 0) {
+              recoveredQuestions = bundle.questions;
+            }
           }
         }
 
-        // 3. Fallback to local selectedTest.submissions if still empty
+        // 3. Fallback to inline selectedTest.submissions if still empty
         if (fetchedSubs.length === 0 && selectedTestInlineSubs) {
-          if (Array.isArray(selectedTestInlineSubs)) {
-            fetchedSubs = selectedTestInlineSubs
-              .map((sub, idx) =>
-                sub
-                  ? {
-                      ...sub,
-                      fbKey: sub.fbKey || sub.studentKey || idx.toString(),
-                    }
-                  : null,
-              )
-              .filter(Boolean);
-          } else {
-            fetchedSubs = Object.entries(selectedTestInlineSubs)
-              .map(([k, v]) => (v ? { ...v, fbKey: k } : null))
-              .filter(Boolean);
-          }
+          fetchedSubs = normalizeSubmissionsList(selectedTestInlineSubs);
         }
 
         if (isCancelled) return;
-        let restoredEval = null;
+
+        const targetEvalIdx =
+          pendingEvalIdx !== null &&
+          Number.isInteger(pendingEvalIdx) &&
+          fetchedSubs[pendingEvalIdx]
+            ? pendingEvalIdx
+            : null;
+        const snapshotBeforeUpdate = selectedTestRef.current;
+
         setSelectedTest((prev) => {
           if (!prev || prev.id !== selectedTestId) return prev;
-          const updated = {
-            ...prev,
+          return mergeStudioBundle({
+            existingTest: prev,
+            questions:
+              recoveredQuestions &&
+              (!prev.questions || prev.questions.length === 0)
+                ? recoveredQuestions
+                : null,
             submissions: fetchedSubs,
-            isSubsLoaded: true,
-            isHeavyLoaded: true,
-          };
-          if (
-            recoveredQuestions &&
-            (!prev.questions || prev.questions.length === 0)
-          ) {
-            updated.questions = recoveredQuestions;
-            updated.isQuestionsLoaded = true;
-          }
-          if (
-            pendingEvalIdx !== null &&
-            Number.isInteger(pendingEvalIdx) &&
-            fetchedSubs[pendingEvalIdx]
-          ) {
-            restoredEval = {
-              sub: fetchedSubs[pendingEvalIdx],
-              test: updated,
-              sIdx: pendingEvalIdx,
-            };
-          }
-          return updated;
+            markQuestionsLoaded: Boolean(recoveredQuestions?.length),
+            markSubsLoaded: true,
+          });
         });
+
         if (pendingEvalIdx !== null) {
           setPendingEvalIdx(null);
-          if (restoredEval) {
-            setEvaluateSub(restoredEval);
+          if (
+            targetEvalIdx !== null &&
+            snapshotBeforeUpdate?.id === selectedTestId
+          ) {
+            const restoredTest = mergeStudioBundle({
+              existingTest: snapshotBeforeUpdate,
+              questions:
+                recoveredQuestions &&
+                (!snapshotBeforeUpdate.questions ||
+                  snapshotBeforeUpdate.questions.length === 0)
+                  ? recoveredQuestions
+                  : null,
+              submissions: fetchedSubs,
+              markQuestionsLoaded: Boolean(recoveredQuestions?.length),
+              markSubsLoaded: true,
+            });
+            setEvaluateSub({
+              sub: fetchedSubs[targetEvalIdx],
+              test: restoredTest,
+              sIdx: targetEvalIdx,
+            });
           }
         }
       } catch (e) {
@@ -727,7 +779,7 @@ export default function ManageTests() {
     selectedTestId,
     selectedTestIsLocal,
     selectedTestSubsLoaded,
-    selectedTestCreatorUid,
+    selectedTestQuestionsLoaded,
     selectedTestDbKey,
     selectedTestInlineSubs,
     activeTab,
@@ -735,6 +787,86 @@ export default function ManageTests() {
     hasEvaluateSub,
     hasPendingEvalRestore,
     pendingEvalIdx,
+  ]);
+
+  // 2B. AUTO-RECONCILE SUBMISSIONS WHEN LIVE METADATA COUNT CHANGES
+  const liveContextSubCount = useMemo(() => {
+    if (!selectedTestId) return null;
+    const matched = baseTests.find((item) => item.id === selectedTestId);
+    return matched && typeof matched.submissionCount === "number"
+      ? matched.submissionCount
+      : null;
+  }, [baseTests, selectedTestId]);
+  const syncedSubCountKeyRef = useRef("");
+
+  useEffect(() => {
+    if (
+      !selectedTestId ||
+      selectedTestIsLocal ||
+      !selectedTestSubsLoaded ||
+      isSubsLoading ||
+      liveContextSubCount === null ||
+      liveContextSubCount === loadedSubsLength
+    ) {
+      return;
+    }
+
+    const syncKey = `${selectedTestId}:${liveContextSubCount}`;
+    if (syncedSubCountKeyRef.current === syncKey) return;
+    syncedSubCountKeyRef.current = syncKey;
+
+    let cancelled = false;
+    const reconcileSubmissions = async () => {
+      let freshSubs = null;
+      try {
+        const sSnap = await withBoundedTimeout(
+          get(ref(database, `test_submissions/${selectedTestId}`)),
+          4500,
+          "test_submissions_reconcile",
+        );
+        if (sSnap.exists() && sSnap.val()?.submissions) {
+          freshSubs = normalizeSubmissionsList(sSnap.val().submissions);
+        }
+      } catch {
+        /* fallback to server bundle below */
+      }
+
+      if ((!freshSubs || freshSubs.length === 0) && !cancelled) {
+        const bundle = await fetchStudioBundleFromServer({
+          testId: selectedTestId,
+          legacyKey: selectedTestDbKey || selectedTestId,
+          includeQuestions: false,
+          includeSubmissions: true,
+        });
+        if (bundle?.submissions) {
+          freshSubs = bundle.submissions;
+        }
+      }
+
+      if (!cancelled && Array.isArray(freshSubs)) {
+        setSelectedTest((prev) => {
+          if (!prev || prev.id !== selectedTestId) return prev;
+          return mergeStudioBundle({
+            existingTest: prev,
+            submissions: freshSubs,
+            markSubsLoaded: true,
+          });
+        });
+      }
+    };
+
+    reconcileSubmissions();
+    return () => {
+      cancelled = true;
+    };
+  }, [
+    selectedTestId,
+    selectedTestIsLocal,
+    selectedTestDbKey,
+    selectedTestSubsLoaded,
+    isSubsLoading,
+    liveContextSubCount,
+    loadedSubsLength,
   ]);
 
   const fetchLiveTelemetryRef = useRef(null);
@@ -930,41 +1062,36 @@ export default function ManageTests() {
             (async () => {
               let freshSubs = null;
               try {
-                const sSnap = await get(
-                  ref(database, `test_submissions/${selectedTest.id}`),
+                const sSnap = await withBoundedTimeout(
+                  get(ref(database, `test_submissions/${refreshTargetId}`)),
+                  4500,
+                  "test_submissions_refresh",
                 );
-                if (sSnap.exists() && sSnap.val().submissions) {
-                  const subData = sSnap.val().submissions;
-                  freshSubs = Object.keys(subData)
-                    .map((k) => ({ ...subData[k], fbKey: k }))
-                    .filter(Boolean);
+                if (sSnap.exists() && sSnap.val()?.submissions) {
+                  freshSubs = normalizeSubmissionsList(sSnap.val().submissions);
                 }
               } catch {
-                /* fallback to legacy recovery below */
+                /* fallback to studio-bundle server endpoint below */
               }
-              if (
-                !freshSubs &&
-                (!selectedTest.creatorUid || Boolean(selectedTest.dbKey))
-              ) {
-                const { res: recRes, data: recData } = await authFetchJson(
-                  "/api/exam/legacy/recover",
-                  {
-                    testId: selectedTest.id,
-                    legacyKey: selectedTest.dbKey || selectedTest.id,
-                  },
-                );
-                if (
-                  recRes.ok &&
-                  recData?.success &&
-                  Array.isArray(recData.submissions)
-                ) {
-                  freshSubs = recData.submissions;
+              if (!freshSubs || freshSubs.length === 0) {
+                const bundle = await fetchStudioBundleFromServer({
+                  testId: refreshTargetId,
+                  legacyKey: selectedTest.dbKey || refreshTargetId,
+                  includeQuestions: false,
+                  includeSubmissions: true,
+                });
+                if (bundle?.submissions) {
+                  freshSubs = bundle.submissions;
                 }
               }
               if (freshSubs) {
                 setSelectedTest((prev) => {
-                  if (!prev || prev.id !== selectedTest.id) return prev;
-                  return { ...prev, submissions: freshSubs, isSubsLoaded: true };
+                  if (!prev || prev.id !== refreshTargetId) return prev;
+                  return mergeStudioBundle({
+                    existingTest: prev,
+                    submissions: freshSubs,
+                    markSubsLoaded: true,
+                  });
                 });
               }
             })(),
@@ -1426,19 +1553,45 @@ export default function ManageTests() {
 
   const printTestPaper = async (t) => {
     setIsActionLoading(true);
-    let questions = t.questions || [];
+    let questions = normalizeQuestionsList(t.questions);
     try {
       if (questions.length === 0 && !t.isLocal) {
         try {
-          const qSnap = await get(ref(database, `test_questions/${t.id}`));
+          const qSnap = await withBoundedTimeout(
+            get(ref(database, `test_questions/${t.id}`)),
+            4500,
+            "test_questions_print",
+          );
           if (qSnap.exists()) {
-            questions = qSnap.val().questions || [];
-            setSelectedTest((prev) =>
-              prev && prev.id === t.id ? { ...prev, questions } : prev,
-            );
+            const rawQVal = qSnap.val();
+            questions = normalizeQuestionsList(rawQVal?.questions ?? rawQVal);
           }
         } catch (e) {
-          console.warn("Could not fetch questions for printing:", e);
+          console.warn("Could not fetch test_questions directly for printing:", e);
+        }
+
+        if (questions.length === 0) {
+          const bundle = await fetchStudioBundleFromServer({
+            testId: t.id,
+            legacyKey: t.dbKey || t.id,
+            includeQuestions: true,
+            includeSubmissions: false,
+          });
+          if (bundle?.questions?.length) {
+            questions = bundle.questions;
+          }
+        }
+
+        if (questions.length > 0) {
+          setSelectedTest((prev) =>
+            prev && prev.id === t.id
+              ? mergeStudioBundle({
+                  existingTest: prev,
+                  questions,
+                  markQuestionsLoaded: true,
+                })
+              : prev,
+          );
         }
       }
 
@@ -1628,7 +1781,7 @@ export default function ManageTests() {
 
   const persistRegradeBatches = async (testObj, regradedSubs) => {
     if (testObj.isLocal || !regradedSubs || regradedSubs.length === 0) return;
-    const BATCH_SIZE = 250;
+    const BATCH_SIZE = 60;
     for (let i = 0; i < regradedSubs.length; i += BATCH_SIZE) {
       const batch = regradedSubs.slice(i, i + BATCH_SIZE);
       const { res, data: errData } = await authFetchJson(
@@ -1659,12 +1812,15 @@ export default function ManageTests() {
     }
     setIsActionLoading(true);
     let updatedTest = { ...selectedTest, questions: tempQuestions };
+    const normalizedCurrentSubs = normalizeSubmissionsList(
+      updatedTest.submissions,
+    );
 
-    if (updatedTest.submissions && updatedTest.submissions.length > 0) {
+    if (normalizedCurrentSubs.length > 0) {
       updatedTest.submissions = regradeSubmissionsBatch({
         testMeta: updatedTest,
         questions: tempQuestions,
-        submissions: updatedTest.submissions,
+        submissions: normalizedCurrentSubs,
       });
     }
 
@@ -1676,13 +1832,19 @@ export default function ManageTests() {
         includeQuestions: true,
       });
 
-      // 🔥 Real-time sync for active evaluation view
-      if (evaluateSub && updatedTest.submissions) {
+      // 🔥 Real-time sync for active evaluation view (identity-safe)
+      if (evaluateSub && Array.isArray(updatedTest.submissions)) {
         setEvaluateSub((prev) => {
           if (!prev) return null;
-          const targetSub = updatedTest.submissions[prev.sIdx];
+          const matchedIdx = findSubmissionIndexByIdentity(
+            updatedTest.submissions,
+            getSubmissionIdentityKey(prev.sub, ""),
+            prev.sIdx,
+          );
+          const targetSub =
+            matchedIdx >= 0 ? updatedTest.submissions[matchedIdx] : null;
           return targetSub
-            ? { ...prev, test: updatedTest, sub: targetSub }
+            ? { ...prev, test: updatedTest, sub: targetSub, sIdx: matchedIdx }
             : prev;
         });
       }
@@ -1727,7 +1889,14 @@ export default function ManageTests() {
       return;
     }
 
-    const newSub = result.submission;
+    const identityKey = getSubmissionIdentityKey(
+      evaluateSub.sub,
+      evaluateSub.sIdx?.toString() || "",
+    );
+    const newSub = {
+      ...result.submission,
+      fbKey: evaluateSub.sub?.fbKey || identityKey,
+    };
     setIsActionLoading(true); // 🔥 Loader chalu
 
     try {
@@ -1741,10 +1910,7 @@ export default function ManageTests() {
               evaluateSub.sub.studentKey ||
               evaluateSub.sub.roll ||
               null,
-            subKey:
-              evaluateSub.sub.fbKey ||
-              evaluateSub.sub.studentKey ||
-              evaluateSub.sIdx?.toString(),
+            subKey: identityKey,
             newSubPayload: newSub,
             isLegacy: !selectedTest.creatorUid,
             legacyKey: selectedTest.dbKey || selectedTest.id,
@@ -1757,15 +1923,18 @@ export default function ManageTests() {
         }
       }
 
-      const updatedTest = { ...selectedTest };
-      const safeSubs = Array.isArray(updatedTest.submissions)
-        ? updatedTest.submissions.filter(Boolean)
-        : Object.values(updatedTest.submissions || {}).filter(Boolean);
-      safeSubs[evaluateSub.sIdx] = newSub;
-      updatedTest.submissions = safeSubs;
+      const normalizedSubs = normalizeSubmissionsList(selectedTest.submissions);
+      const { submissions: nextSubs, index: matchedIdx } =
+        replaceSubmissionByIdentity(normalizedSubs, newSub, evaluateSub.sIdx);
+      const updatedTest = { ...selectedTest, submissions: nextSubs };
       syncUpdatedTestState(updatedTest);
       setSelectedTest(updatedTest);
-      setEvaluateSub({ ...evaluateSub, sub: newSub });
+      setEvaluateSub({
+        ...evaluateSub,
+        sub: newSub,
+        test: updatedTest,
+        sIdx: matchedIdx >= 0 ? matchedIdx : evaluateSub.sIdx,
+      });
 
       setModalType(null);
       setEvalOverrides({});
@@ -1786,34 +1955,48 @@ export default function ManageTests() {
     }
   };
 
-  const toggleIndividualPublish = async (sIdx, currentStatus) => {
+  const toggleIndividualPublish = async (sIdx, currentStatus, subKey) => {
     setIsActionLoading(true);
     try {
-      const safeSubmissions = Array.isArray(selectedTest.submissions)
-        ? selectedTest.submissions.filter(Boolean)
-        : Object.values(selectedTest.submissions || {}).filter(Boolean);
-      const targetSub = safeSubmissions[sIdx];
+      const safeSubmissions = normalizeSubmissionsList(selectedTest?.submissions);
+      const matchedIdx = findSubmissionIndexByIdentity(
+        safeSubmissions,
+        subKey,
+        sIdx,
+      );
+      const targetSub = matchedIdx >= 0 ? safeSubmissions[matchedIdx] : null;
       if (!targetSub) throw new Error("Target submission not found");
 
+      const resolvedSubKey = getSubmissionIdentityKey(
+        targetSub,
+        matchedIdx.toString(),
+      );
       const newStatus = !currentStatus;
 
       if (!selectedTest.isLocal) {
-        const { res } = await authFetchJson("/api/exam/submission/publish", {
-          testId: selectedTest.id,
-          studentKey: targetSub.uid || targetSub.studentKey || null,
-          subKey: targetSub.fbKey || targetSub.studentKey || sIdx.toString(),
-          isPublished: newStatus,
-          isLegacy: !selectedTest.creatorUid,
-          legacyKey: selectedTest.dbKey || selectedTest.id,
-        });
+        const { res, data: errData } = await authFetchJson(
+          "/api/exam/submission/publish",
+          {
+            testId: selectedTest.id,
+            studentKey: targetSub.uid || targetSub.studentKey || null,
+            subKey: resolvedSubKey,
+            isPublished: newStatus,
+            isLegacy: !selectedTest.creatorUid,
+            legacyKey: selectedTest.dbKey || selectedTest.id,
+          },
+        );
 
-        if (!res.ok) throw new Error("API Publish Toggle Failed");
+        if (!res.ok) {
+          throw new Error(errData?.message || "API Publish Toggle Failed");
+        }
       }
 
-      const updatedTest = { ...selectedTest };
-      const safeSubs = [...safeSubmissions];
-      safeSubs[sIdx] = { ...targetSub, isPublished: newStatus };
-      updatedTest.submissions = safeSubs;
+      const { submissions: nextSubs } = replaceSubmissionByIdentity(
+        safeSubmissions,
+        { ...targetSub, isPublished: newStatus },
+        matchedIdx,
+      );
+      const updatedTest = { ...selectedTest, submissions: nextSubs };
       syncUpdatedTestState(updatedTest);
       setSelectedTest(updatedTest);
 
@@ -1826,7 +2009,7 @@ export default function ManageTests() {
       console.error("Publish Toggle Error:", e);
       setSysAlert({
         title: "Error",
-        msg: "Failed to update individual publish status.",
+        msg: e?.message || "Failed to update individual publish status.",
         type: "error",
       });
     } finally {
@@ -1834,43 +2017,62 @@ export default function ManageTests() {
     }
   };
 
-  const deleteSubmission = (sIdx, subName) => {
+  const deleteSubmission = (sIdx, subName, subKey) => {
     setSysConfirm({
       title: "Delete Submission?",
       msg: `Are you sure you want to permanently delete the submission for "${subName}"? (Use this to remove Demo/Dummy tests)`,
       action: async () => {
         setIsActionLoading(true);
         try {
-          // Force convert object to array to prevent crashes
-          const safeSubmissions = Array.isArray(selectedTest.submissions)
-            ? selectedTest.submissions.filter(Boolean)
-            : Object.values(selectedTest.submissions || {}).filter(Boolean);
-          const targetSub = safeSubmissions[sIdx];
+          const latestTest = selectedTestRef.current || selectedTest;
+          const safeSubmissions = normalizeSubmissionsList(
+            latestTest?.submissions,
+          );
+          const matchedIdx = findSubmissionIndexByIdentity(
+            safeSubmissions,
+            subKey,
+            sIdx,
+          );
+          const targetSub = matchedIdx >= 0 ? safeSubmissions[matchedIdx] : null;
           if (!targetSub) throw new Error("Target submission not found");
 
-          if (!selectedTest.isLocal) {
-            const { res } = await authFetchJson("/api/exam/submission/delete", {
-              testId: selectedTest.id,
-              studentUid: targetSub.uid || targetSub.studentKey || null,
-              subKey:
-                targetSub.fbKey || targetSub.studentKey || sIdx.toString(),
-              isLegacy: !selectedTest.creatorUid,
-              legacyKey: selectedTest.dbKey || selectedTest.id,
-            });
+          const resolvedSubKey = getSubmissionIdentityKey(
+            targetSub,
+            matchedIdx.toString(),
+          );
 
-            if (!res.ok) throw new Error("API Delete Failed");
+          if (!latestTest.isLocal) {
+            const { res, data: errData } = await authFetchJson(
+              "/api/exam/submission/delete",
+              {
+                testId: latestTest.id,
+                studentUid: targetSub.uid || targetSub.studentKey || null,
+                subKey: resolvedSubKey,
+                isLegacy: !latestTest.creatorUid,
+                legacyKey: latestTest.dbKey || latestTest.id,
+              },
+            );
+
+            if (!res.ok) {
+              throw new Error(errData?.message || "API Delete Failed");
+            }
           }
 
-          const updatedTest = { ...selectedTest };
-          const safeSubs = [...safeSubmissions];
-          safeSubs.splice(sIdx, 1);
-          updatedTest.submissions = safeSubs;
-          updatedTest.submissionCount = Math.max(
-            0,
-            typeof selectedTest.submissionCount === "number"
-              ? selectedTest.submissionCount - 1
-              : safeSubs.length,
+          const { submissions: safeSubs } = removeSubmissionByIdentity(
+            safeSubmissions,
+            resolvedSubKey,
+            matchedIdx,
           );
+          const updatedTest = {
+            ...latestTest,
+            submissions: safeSubs,
+            submissionCount: Math.max(
+              0,
+              typeof latestTest.submissionCount === "number"
+                ? latestTest.submissionCount - 1
+                : safeSubs.length,
+            ),
+          };
           syncUpdatedTestState(updatedTest);
           setSelectedTest(updatedTest);
 
@@ -1883,7 +2085,7 @@ export default function ManageTests() {
           console.error("Delete Error:", e);
           setSysAlert({
             title: "Error",
-            msg: "Failed to delete submission.",
+            msg: e?.message || "Failed to delete submission.",
             type: "error",
           });
         } finally {
@@ -1897,10 +2099,7 @@ export default function ManageTests() {
     if (!selectedTest || !Array.isArray(items) || items.length === 0) return;
     setIsActionLoading(true);
     try {
-      const rawSubs = selectedTest.submissions;
-      const safeSubmissions = Array.isArray(rawSubs)
-        ? rawSubs.filter(Boolean)
-        : Object.values(rawSubs || {}).filter(Boolean);
+      const safeSubmissions = normalizeSubmissionsList(selectedTest.submissions);
 
       const targets = items.map((item) => ({
         subKey: item.subKey,
@@ -1924,10 +2123,21 @@ export default function ManageTests() {
         }
       }
 
+      const subKeySet = new Set(
+        items
+          .map((x) => String(x.subKey || x.studentKey || "").trim())
+          .filter(Boolean),
+      );
       const idxSet = new Set(items.map((x) => x.targetIdx));
       for (let i = 0; i < safeSubmissions.length; i++) {
-        if (idxSet.has(i) && safeSubmissions[i]) {
-          safeSubmissions[i] = { ...safeSubmissions[i], isPublished: nextPublished };
+        const curSub = safeSubmissions[i];
+        if (!curSub) continue;
+        const curKey = getSubmissionIdentityKey(curSub, "");
+        if (
+          (subKeySet.size > 0 && subKeySet.has(curKey)) ||
+          (subKeySet.size === 0 && idxSet.has(i))
+        ) {
+          safeSubmissions[i] = { ...curSub, isPublished: nextPublished };
         }
       }
 
@@ -2016,10 +2226,7 @@ export default function ManageTests() {
 
   const regradeAllFromLedger = () => {
     if (!selectedTest) return;
-    const rawSubs = selectedTest.submissions;
-    const safeSubs = Array.isArray(rawSubs)
-      ? rawSubs.filter(Boolean)
-      : Object.values(rawSubs || {}).filter(Boolean);
+    const safeSubs = normalizeSubmissionsList(selectedTest.submissions);
 
     if (safeSubs.length === 0) {
       setSysAlert({
@@ -2038,13 +2245,17 @@ export default function ManageTests() {
       action: async () => {
         setIsActionLoading(true);
         try {
+          const latestTest = selectedTestRef.current || selectedTest;
+          const latestSafeSubs = normalizeSubmissionsList(
+            latestTest?.submissions,
+          );
           const regradedSubs = regradeSubmissionsBatch({
-            testMeta: selectedTest,
-            questions: selectedTest.questions || [],
-            submissions: safeSubs,
+            testMeta: latestTest,
+            questions: latestTest.questions || [],
+            submissions: latestSafeSubs,
           });
-          await persistRegradeBatches(selectedTest, regradedSubs);
-          const updatedTest = { ...selectedTest, submissions: regradedSubs };
+          await persistRegradeBatches(latestTest, regradedSubs);
+          const updatedTest = { ...latestTest, submissions: regradedSubs };
           syncUpdatedTestState(updatedTest);
           setSelectedTest(updatedTest);
           setSysAlert({
@@ -2066,11 +2277,7 @@ export default function ManageTests() {
     });
   };
 
-  const evalCandidates = selectedTest?.submissions
-    ? Array.isArray(selectedTest.submissions)
-      ? selectedTest.submissions.filter(Boolean)
-      : Object.values(selectedTest.submissions || {}).filter(Boolean)
-    : [];
+  const evalCandidates = normalizeSubmissionsList(selectedTest?.submissions);
 
   const switchEvalCandidate = (nextIdx) => {
     const target = evalCandidates[nextIdx];
@@ -2330,12 +2537,22 @@ export default function ManageTests() {
                 onShowMore={(reset) =>
                   setSubsVisibleCount((prev) => (reset ? 25 : prev + 25))
                 }
-                onEvaluate={(sub, targetIdx) => {
+                onEvaluate={(sub, targetIdx, subKey) => {
                   if (typeof window !== "undefined") window.scrollTo(0, 0);
+                  const normalizedSubs = normalizeSubmissionsList(
+                    selectedTest?.submissions,
+                  );
+                  const matchedIdx = findSubmissionIndexByIdentity(
+                    normalizedSubs,
+                    subKey || getSubmissionIdentityKey(sub, ""),
+                    targetIdx,
+                  );
+                  const targetSub =
+                    matchedIdx >= 0 ? normalizedSubs[matchedIdx] : sub;
                   setEvaluateSub({
-                    sub,
+                    sub: targetSub,
                     test: selectedTest,
-                    sIdx: targetIdx,
+                    sIdx: matchedIdx >= 0 ? matchedIdx : targetIdx,
                   });
                   setEvalFilter("all");
                 }}
